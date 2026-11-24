@@ -69,7 +69,12 @@ class AccountProducer {
     try {
       // Chromium co the crash (OOM / /dev/shm nho) trong luc server chay lien tuc.
       // Kiem tra va launch lai truoc moi lan tao tai khoan de khong fail hang loat.
-      if (this.registrar && typeof this.registrar.ensureAlive === 'function') {
+      // Hybrid chi can browser luc giai captcha (trong registerOne); khong launch som.
+      if (
+        this.registrar
+        && !this.registrar.hybridEnabled
+        && typeof this.registrar.ensureAlive === 'function'
+      ) {
         await this.registrar.ensureAlive(this.log);
       }
       const created = await mailbox.create();
@@ -124,7 +129,11 @@ class AccountProducer {
       this.registering = false;
       // OOM defense: dong context/page cu, mo context moi sau MOI account.
       // Browser duoc giu lai nen warmup worker khong bi anh huong.
-      if (this.registrar && typeof this.registrar.recyclePage === 'function') {
+      if (
+        this.registrar
+        && !this.registrar.hybridEnabled
+        && typeof this.registrar.recyclePage === 'function'
+      ) {
         try {
           await this.registrar.recyclePage();
         } catch (err) {
@@ -182,6 +191,12 @@ class AccountProducer {
    */
   async maybeRestartBrowser() {
     if (!this.registrar || typeof this.registrar.relaunch !== 'function') return false;
+    // Hybrid co the chua bao gio mo browser -> khong khoi dong chi de restart.
+    if (
+      this.registrar.hybridEnabled
+      && typeof this.registrar.isHealthy === 'function'
+      && !this.registrar.isHealthy()
+    ) return false;
     let reason = null;
     if (this.restartEveryMs > 0 && this.lastBrowserRestartAt) {
       const age = Date.now() - this.lastBrowserRestartAt;

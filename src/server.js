@@ -174,7 +174,9 @@ async function main() {
     mailbox: { ...(cfg.mailbox || {}), provider: mailboxProvider },
   };
   const registrar = new VSPhoneRegistrar(regCfg, console.log);
-  await registrar.launch();
+  // Hybrid khong giu browser suot ngay: browser chi duoc launch khi can captcha
+  // (hoac khi chay che do full-browser). Warmup/login bang mat khau dung API thuan.
+  if (!registrar.hybridEnabled) await registrar.launch();
 
   const producer = new AccountProducer({
     registrar,
@@ -215,15 +217,14 @@ async function main() {
       }
       let session = null;
       try {
-        session = await registrar.newLightSession(console.log);
-        const first = await session.loginExisting(job.account, {
-          timeoutMs: Math.min(120000, Math.max(1000, job.expiresAt - Date.now())),
-        });
+        const loginTarget = registrar.hybridEnabled
+          ? registrar
+          : (session = await registrar.newLightSession(console.log));
+        const timeoutMs = Math.min(120000, Math.max(1000, job.expiresAt - Date.now()));
+        const first = await loginTarget.loginExisting(job.account, { timeoutMs });
         console.log(`[warmup] worker ${id}: login 1 ${job.account.email} ok (code=${first.apiCode})`);
-        await session.logout();
-        const second = await session.loginExisting(job.account, {
-          timeoutMs: Math.min(120000, Math.max(1000, job.expiresAt - Date.now())),
-        });
+        await loginTarget.logout();
+        const second = await loginTarget.loginExisting(job.account, { timeoutMs });
         console.log(`[warmup] worker ${id}: login 2 ${job.account.email} ok (code=${second.apiCode}) — multi-progress`);
       } catch (err) {
         console.error(`[warmup] worker ${id} loi (${job.account.email}): ${err.message}`);
@@ -286,8 +287,10 @@ async function main() {
       try {
         picked = await db.takeForBuff({ ttlDays: buffTtlDays, inviteCode: invite });
         if (!picked) break;
-        session = await registrar.newLightSession(console.log);
-        const res = await session.loginExisting(
+        const loginTarget = registrar.hybridEnabled
+          ? registrar
+          : (session = await registrar.newLightSession(console.log));
+        const res = await loginTarget.loginExisting(
           { email: picked.email, password: picked.password },
           { channel: invite, timeoutMs: 120000 },
         );
@@ -331,12 +334,13 @@ async function main() {
     for (let attempt = 1; attempt <= buffMaxAttempts; attempt++) {
       let session = null;
       try {
-        await registrar.ensureAlive(console.log);
+        if (!registrar.hybridEnabled) await registrar.ensureAlive(console.log);
         const mailbox = createMailbox({ ...regCfg.mailbox }, console.log);
         await mailbox.create();
         const password = genPassword(cfg.passwordLength || 12);
-        session = await registrar.newSession();
-        const account = await session.registerOne({
+        // Hybrid tu mo page ngan han luc can captcha; khong can session o day.
+        if (!registrar.hybridEnabled) session = await registrar.newSession();
+        const account = await registrar.registerOne({
           email: mailbox.address,
           password,
           mailbox,
@@ -411,6 +415,7 @@ async function main() {
             ? { enabled: true, ttlDays: buffTtlDays, ...(await db.buffStats({ ttlDays: buffTtlDays })) }
             : { enabled: false },
           browser: {
+            mode: registrar.hybridEnabled ? 'hybrid-on-captcha' : 'full-browser',
             healthy: typeof registrar.isHealthy === 'function' ? registrar.isHealthy() : null,
             relaunches: registrar.relaunchCount || 0,
             recycles: registrar.recycleCount || 0,
@@ -494,6 +499,7 @@ async function main() {
     const restartDesc = restartEveryMs > 0 || restartAfterFailures > 0
       ? `restart browser moi ${Math.round(restartEveryMs / 60000)}p/sau ${restartAfterFailures} loi lien tiep`
       : 'restart browser tat';
+    console.log(`[server] che do: ${registrar.hybridEnabled ? 'hybrid (API thuan, browser chi luc captcha)' : 'full-browser'}`);
     console.log(`[server] producer: ${producerEnabled ? `bat (inboxkitten, nghi ${producerDelay}ms, dung khi pool day ${maxAccounts}, ${restartDesc})` : 'tat (--no-producer)'}`);
     console.log(`[server] multi-login: ${multiLogin ? `bat (${loginWorkers} worker, han ${loginWindowMs}ms)` : 'tat (them --multi-login de bat)'}`);
     console.log(`[server] buff: ${buffEnabled ? `bat (/buff?invite=..., che do ${buffMode}, bang ${dbCfg.buffTable}, han ${buffTtlDays} ngay, khong cap; uu tien dung account producer dang tao)` : 'tat'}`);

@@ -2,6 +2,18 @@
 
 Tool tự động đăng ký tài khoản trên **cloud.vsphone.com** (VSPhone – cloud phone Android).
 
+## Luồng Hybrid (mặc định)
+
+`hybrid: true` trong `config.json` (có thể tắt bằng `"hybrid": false` để quay lại full-browser):
+
+- `checkEmail`, `smsSend`, `login` gọi **trực tiếp API** `https://api.vsphone.com/vsphone`;
+- browser **chỉ bật khi cần giải captcha Aliyun**, lấy `captchaVerifyParam` rồi đóng context;
+- login bằng mật khẩu (warmup, `/buff?...&mode=login`) **không dùng browser**;
+- vẫn đi qua captcha/risk gate của server: nếu VSPhone yêu cầu captcha, tool chạy solver thật và gửi `captchaVerifyParam` hợp lệ;
+- response login API đã có `token` và `userId` nên không cần đọc `localStorage`.
+
+Kết quả đăng ký trả về: `email`, `password`/`passwd`, `userId`/`userid`, `token`.
+
 ## Chế độ Pool (khuyến dùng) — server trả account `email|password|userId|token`
 
 Khác với chế độ cũ (mỗi request API tự đăng ký một account), chế độ Pool tách làm 2 phần:
@@ -30,7 +42,7 @@ npm run start:producer -- --delay 15000
 
 # lấy account (cần apiKey trong config.server.apiKeys hoặc API_KEYS env)
 curl -H "x-api-key: changeme-key-1" http://localhost:3000/register
-# => {"ok":true,"account":"abc123@inboxkitten.com|Pass@123", ...}
+# => {"ok":true,"account":"abc123@inboxkitten.com|Pass@123|62202793|zmnRc187...","email":"...","passwd":"...","userid":"62202793","token":"zmnRc187...", ...}
 
 # trả thẳng chuỗi email|password|userId|token
 curl -H "x-api-key: changeme-key-1" "http://localhost:3000/register?format=raw"

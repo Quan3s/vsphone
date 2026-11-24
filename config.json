@@ -6,6 +6,7 @@
   "delayJitterMs": 10000,
   "headless": false,
   "slowMo": 0,
+  "hybrid": true,
   "captchaTimeoutMs": 300000,
   "mailTimeoutMs": 180000,
   "autoCaptcha": true,

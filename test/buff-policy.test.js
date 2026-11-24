@@ -100,7 +100,8 @@ const { VSPhoneRegistrar } = require('../src/registrar');
 
   // --- loginExisting: inject channel vao request login, KHONG doi sang che do dang ky ---
   const reg = Object.create(VSPhoneRegistrar.prototype);
-  reg.cfg = { loginUrl: 'https://cloud.vsphone.com/login' };
+  // Test nay kiem tra duong full-browser (co inject channel tren request).
+  reg.cfg = { loginUrl: 'https://cloud.vsphone.com/login', hybrid: false };
   reg.log = quiet;
   let visited = null;
   let routePattern = null;

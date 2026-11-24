@@ -2,6 +2,7 @@
 
 const { chromium } = require('playwright');
 const { solveAliyunPuzzle, attachImageCollector } = require('./aliyun-captcha');
+const { VSPhoneApiClient } = require('./api-client');
 
 const SEL = {
   email: 'input[placeholder="Please enter your email address"]',
@@ -42,6 +43,22 @@ class VSPhoneRegistrar {
     this.relaunchCount = 0;
     this.recycleCount = 0;
     this.lastRelaunchAt = null;
+    if (!this._api) {
+      this._api = new VSPhoneApiClient(
+        {
+          apiBase: cfg.apiBase,
+          appVersion: cfg.appVersion,
+          locale: cfg.locale || 'en',
+          userId: cfg.apiUserId ?? '0',
+        },
+        log,
+      );
+    }
+  }
+
+  /** Hybrid mac dinh bat; dat hybrid:false trong config de quay lai full-browser. */
+  get hybridEnabled() {
+    return this.cfg.hybrid !== false;
   }
 
   /** Tao context/page chinh (dung lai khi can "lam sach" memory sau moi account). */
@@ -263,7 +280,26 @@ class VSPhoneRegistrar {
     });
   }
 
+  /**
+   * Hybrid login: goi truc tiep /api/user/login, KHONG can browser.
+   * Tra ve token/userId ngay tu response (site cung luu vao localStorage).
+   */
+  async loginExistingHybrid({ email, password }, { channel = '' } = {}) {
+    const res = await this._api.login({ email, password, channel });
+    if (res.code !== 200) {
+      throw new Error(`login that bai: ${JSON.stringify(res)}`);
+    }
+    const data = res.data || {};
+    const token = data.token || res.token || null;
+    const userId = data.userId || res.userId || null;
+    if (!token) throw new Error(`login that bai: khong co token trong response (${JSON.stringify(res).slice(0, 300)})`);
+    return { token, userId: userId ? String(userId) : null, apiCode: res.code };
+  }
+
   async loginExisting({ email, password }, { timeoutMs = 120000, channel = '' } = {}) {
+    if (this.hybridEnabled) {
+      return this.loginExistingHybrid({ email, password }, { channel });
+    }
     const page = this.page;
     // Ma moi cua VSPhone chinh la field `channel` trong /api/user/login (header + body).
     // Khong dung ?channel= / localStorage: site se hieu la DANG KY MOI va bat nhap
@@ -319,6 +355,8 @@ class VSPhoneRegistrar {
   /** Logout phia client: xoa token/session roi quay ve trang login. */
   async logout() {
     const page = this.page;
+    // Hybrid login khong mo page -> logout khong can lam gi.
+    if (!page || page.isClosed()) return;
     await page
       .evaluate(() => {
         try {
@@ -535,7 +573,140 @@ class VSPhoneRegistrar {
    * - password: mat khau (6-20 ky tu)
    * - mailbox: provider co waitForCode()
    */
+  /**
+   * Lay captchaVerifyParam tu Aliyun bang browser ngan han.
+   * Browser chi bat o day; checkEmail/smsSend/login se do API client thuc hien.
+   * Khong bo qua captcha: van chay SDK that va gui param cho server kiem tra.
+   */
+  async captureCaptchaVerifyParam({ email, channel = '' }) {
+    const log = this.log;
+    const pattern = '**/api/sms/smsSend';
+    await this.ensureAlive(log);
+    const session = await this.newSession();
+    const page = session.page;
+    let resolveCaptured = null;
+    let captured = null;
+
+    await page.route(pattern, async (route) => {
+      let body = null;
+      try { body = JSON.parse(route.request().postData() || '{}'); } catch (_) { /* ignore */ }
+      captured = body;
+      if (resolveCaptured) resolveCaptured(body);
+      // Tra response gia de page khong tu gui smsSend; request that do api-client gui.
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 200, msg: 'success', isRegister: true }),
+      });
+    });
+
+    const registerUrl = channel
+      ? `${this.cfg.loginUrl}${this.cfg.loginUrl.includes('?') ? '&' : '?'}channel=${encodeURIComponent(channel)}`
+      : this.cfg.loginUrl;
+
+    try {
+      await page.goto(registerUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await page.waitForSelector(SEL.email, { timeout: 30000 });
+      await session.typeInto(SEL.email, email, 20);
+      await session.ensureTosChecked();
+      await page.click(SEL.submit);
+      await page.waitForSelector(SEL.getCode, { timeout: 20000 });
+
+      const timeoutMs = Math.max(30000, Number(this.cfg.captchaTimeoutMs) || 120000);
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        captured = null;
+        const capturePromise = new Promise((resolve) => { resolveCaptured = resolve; });
+        const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs));
+
+        await session.openCaptcha();
+        log(`[*] Hybrid: dang giai captcha de lay verifyParam (lan ${attempt}/3)...`);
+        try {
+          await solveAliyunPuzzle(page, session.imageBuffers, log, {
+            maxAttempts: 3,
+            powDelay: this.cfg.powDelay ?? 6000,
+            saveDebug: !!this.cfg.saveDebug,
+          });
+        } catch (err) {
+          log(`[!] Hybrid solver loi: ${err.message}`);
+        }
+
+        const body = await Promise.race([capturePromise, timeoutPromise]);
+        if (body && body.captchaVerifyParam) return body.captchaVerifyParam;
+        log(`[captcha] Hybrid chua lay duoc verifyParam (lan ${attempt}), thu lai...`);
+      }
+      throw new Error('Khong lay duoc captchaVerifyParam sau 3 lan');
+    } finally {
+      await page.unroute(pattern).catch(() => {});
+      await session.closeContext();
+    }
+  }
+
+  /** Dang ky bang API thuan; browser chi mo luc can giai captcha. */
+  async registerOneHybrid({ email, password, mailbox, channel = '' }) {
+    const log = this.log;
+    const api = this._api;
+    const activeChannel = this.pendingBuffInvite || channel;
+    log(`[*] Hybrid dang ky: ${email}${activeChannel ? ` (invite/channel=${activeChannel})` : ''}`);
+
+    const isNew = await api.checkEmail(email);
+    if (!isNew) throw new Error('Email da ton tai tren VSPhone');
+
+    let sms = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const captchaVerifyParam = await this.captureCaptchaVerifyParam({ email, channel: activeChannel });
+      sms = await api.smsSend({ email, captchaVerifyParam });
+      if (sms.code === 200) break;
+      if (isRateLimited(sms)) {
+        const wait = 60000 * attempt;
+        log(`[api] smsSend bi chan tan so, nghi ${Math.round(wait / 1000)}s roi lay captcha moi`);
+        await sleep(wait);
+        continue;
+      }
+      throw new Error(`smsSend loi: ${JSON.stringify(sms)}`);
+    }
+    if (!sms || sms.code !== 200) throw new Error('Khong gui duoc ma xac thuc sau 3 lan');
+    log(`[*] Hybrid da gui ma xac thuc (isRegister=${sms.isRegister})`);
+
+    const code = await mailbox.waitForCode({ timeoutMs: this.cfg.mailTimeoutMs });
+
+    this.submittingLogin = true;
+    let loginRes;
+    try {
+      loginRes = await api.login({ email, password, verifyCode: code, channel: activeChannel });
+    } finally {
+      this.submittingLogin = false;
+    }
+    if (loginRes.code !== 200) {
+      throw new Error(`Dang nhap that bai: ${JSON.stringify(loginRes)}`);
+    }
+
+    const data = loginRes.data || {};
+    const token = data.token || loginRes.token || null;
+    const userId = data.userId || loginRes.userId || null;
+    if (!token) {
+      throw new Error(`Dang nhap that bai: khong co token trong response (${JSON.stringify(loginRes).slice(0, 300)})`);
+    }
+
+    const claimedBy = this.pendingBuffInvite || '';
+    if (claimedBy) this.pendingBuffInvite = '';
+
+    log(`[+] Hybrid dang ky thanh cong: ${email}`);
+    return {
+      email,
+      password,
+      token,
+      userId: userId ? String(userId) : null,
+      // Luong hybrid khong doc localStorage, nhung giu shape de tuong thich.
+      localStorage: { token, userId: userId ? String(userId) : null },
+      createdAt: new Date().toISOString(),
+      ...(claimedBy ? { _buffInvite: claimedBy } : {}),
+    };
+  }
+
   async registerOne({ email, password, mailbox, channel = '' }) {
+    if (this.hybridEnabled) {
+      return this.registerOneHybrid({ email, password, mailbox, channel });
+    }
     const page = this.page;
     const log = this.log;
 
