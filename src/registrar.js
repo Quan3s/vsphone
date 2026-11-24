@@ -235,8 +235,40 @@ class VSPhoneRegistrar {
    * Dang nhap bang email/mat khau co san (khong can ma xac thuc).
    * Flow that cua VSPhone: CHECK_EMAIL -> (email ton tai) LOGIN -> submit /api/user/login.
    */
-  async loginExisting({ email, password }, { timeoutMs = 120000 } = {}) {
+  /**
+   * Override `channel` trong /api/user/login (header + body) tai thoi diem request.
+   * getChannel() duoc goi khi request xay ra -> /buff co the chim lua mot dang ky
+   * dang chay cua producer bang cach gan invite muon hon luc submit.
+   */
+  async injectLoginChannel(page, getChannel) {
+    const pattern = '**/api/user/login';
+    await page.unroute(pattern).catch(() => {});
+    await page.route(pattern, async (route) => {
+      const channel = getChannel();
+      if (!channel) return route.continue();
+      const req = route.request();
+      const headers = { ...req.headers(), channel };
+      let postData = req.postData() || '';
+      try {
+        const json = JSON.parse(postData);
+        if (json && typeof json === 'object') {
+          json.channel = channel;
+          postData = JSON.stringify(json);
+          headers['content-length'] = String(Buffer.byteLength(postData));
+        }
+      } catch (_) {
+        /* body khong phai JSON thi giu nguyen */
+      }
+      await route.continue({ headers, postData });
+    });
+  }
+
+  async loginExisting({ email, password }, { timeoutMs = 120000, channel = '' } = {}) {
     const page = this.page;
+    // Ma moi cua VSPhone chinh la field `channel` trong /api/user/login (header + body).
+    // Khong dung ?channel= / localStorage: site se hieu la DANG KY MOI va bat nhap
+    // verification code. Tai day ta inject channel thang vao request login cua account co san.
+    if (channel) await this.injectLoginChannel(page, () => channel);
     await page.goto(this.cfg.loginUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.evaluate(() => {
       try {
@@ -467,9 +499,9 @@ class VSPhoneRegistrar {
   }
 
   /** 1 lan goi checkEmail (khong retry). Tra {code, data}. */
-  async checkEmailOnce(email) {
+  async checkEmailOnce(email, { url = this.cfg.loginUrl } = {}) {
     const page = this.page;
-    await page.goto(this.cfg.loginUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.waitForSelector(SEL.email, { timeout: 30000 });
     await page.fill(SEL.email, email);
     await this.ensureTosChecked();
@@ -482,9 +514,9 @@ class VSPhoneRegistrar {
    * Kiem tra email co ton tai hay khong, tu retry khi VSPhone tra code 1014
    * ("Your operations are too frequent").
    */
-  async checkEmail(email, { retries = 5, baseDelayMs = 60000 } = {}) {
+  async checkEmail(email, { retries = 5, baseDelayMs = 60000, url = this.cfg.loginUrl } = {}) {
     for (let attempt = 1; attempt <= retries; attempt++) {
-      const res = await this.checkEmailOnce(email);
+      const res = await this.checkEmailOnce(email, { url });
       if (res && res.code === 200) return res.data === true;
       if (isRateLimited(res)) {
         const wait = baseDelayMs * attempt;
@@ -503,15 +535,35 @@ class VSPhoneRegistrar {
    * - password: mat khau (6-20 ky tu)
    * - mailbox: provider co waitForCode()
    */
-  async registerOne({ email, password, mailbox }) {
+  async registerOne({ email, password, mailbox, channel = '' }) {
     const page = this.page;
     const log = this.log;
 
-    log(`[*] Dang ky: ${email}`);
+    log(`[*] Dang ky: ${email}${channel ? ` (invite/channel=${channel})` : ''}`);
+
+    // pendingBuffInvite co the duoc gan BAO GIO TRUOC LUC SUBMIT (khi /buff goi
+    // trong luc producer dang tao account) -> override channel ngay tren request.
+    await this.injectLoginChannel(page, () => this.pendingBuffInvite || channel);
+
+    // VSPhone chi CONG INVITE khi dang ky account MOI voi ?channel=<code>:
+    // App se luu channel vao localStorage, chuyen form sang che do REGISTER roi
+    // gui channel trong header + body cua /api/user/login (loginType=0).
+    const registerUrl = channel
+      ? `${this.cfg.loginUrl}${this.cfg.loginUrl.includes('?') ? '&' : '?'}channel=${encodeURIComponent(channel)}`
+      : this.cfg.loginUrl;
 
     // --- buoc 1: check email (co retry khi bi rate-limit)
-    const isNew = await this.checkEmail(email);
-    if (!isNew) throw new Error('Email da ton tai tren VSPhone');
+    // Khi co ?channel= thi site da o che do REGISTER: click submit KHONG goi
+    // /api/user/checkEmail ma hien luon form xac thuc -> bo qua buoc check.
+    if (channel) {
+      await page.goto(registerUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await page.waitForSelector(SEL.email, { timeout: 30000 });
+      await page.fill(SEL.email, email);
+      await this.ensureTosChecked();
+    } else {
+      const isNew = await this.checkEmail(email, { url: registerUrl });
+      if (!isNew) throw new Error('Email da ton tai tren VSPhone');
+    }
 
     // --- buoc 2: form dang ky xuat hien
     await page.waitForSelector(SEL.getCode, { timeout: 20000 });
@@ -570,7 +622,12 @@ class VSPhoneRegistrar {
     // Luu y: response cua /api/user/login co the bi mat body do browser
     // navigate ngay sau khi server tra ve -> khong doi JSON, doi token trong
     // localStorage giong cach bot vmos lam.
-    await page.click(SEL.submit);
+    this.submittingLogin = true;
+    try {
+      await page.click(SEL.submit);
+    } finally {
+      this.submittingLogin = false;
+    }
 
     let token = null;
     let userId = null;
@@ -590,6 +647,11 @@ class VSPhoneRegistrar {
         `Dang nhap that bai: khong thay token trong localStorage${pageError ? ` (${pageError})` : ''}`,
       );
     }
+
+    // Neu /buff da chim lua dang ky nay, gan invite code vao account de producer
+    // biet can luu vao bang buff va tra lai cho request dang doi.
+    const claimedBy = this.pendingBuffInvite || '';
+    if (claimedBy) this.pendingBuffInvite = '';
 
     // dump TOAN BO localStorage de tra ve qua API (khong luu gi ca)
     const localStorage_ = await page
@@ -621,6 +683,8 @@ class VSPhoneRegistrar {
       userId: userId ? String(userId) : null,
       localStorage: localStorage_,
       createdAt: new Date().toISOString(),
+      // Set khi /buff chim lua dang ky cua producer (không đưa vào pool chính).
+      ...(claimedBy ? { _buffInvite: claimedBy } : {}),
     };
   }
 }

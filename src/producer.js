@@ -17,6 +17,8 @@ class AccountProducer {
     jitterMs = 0,
     passwordLength = 12,
     maxAccounts = 50,
+    maxAgeSeconds = 1800,
+    buffTtlDays = 7,
     restartEveryMs = 0,
     restartAfterFailures = 0,
     log = console.log,
@@ -31,6 +33,8 @@ class AccountProducer {
     this.jitterMs = Math.max(0, Number(jitterMs) || 0);
     this.passwordLength = passwordLength;
     this.maxAccounts = Math.max(1, Number(maxAccounts) || 50);
+    this.maxAgeSeconds = Math.max(1, Number(maxAgeSeconds) || 1800);
+    this.buffTtlDays = Math.max(1, Number(buffTtlDays) || 7);
     this.restartEveryMs = Math.max(0, Number(restartEveryMs) || 0);
     this.restartAfterFailures = Math.max(0, Number(restartAfterFailures) || 0);
     this.log = log;
@@ -38,6 +42,9 @@ class AccountProducer {
     this.created = 0;
     this.failed = 0;
     this.skipped = 0;
+    this.createdForBuff = 0;
+    this.movedToBuff = 0;
+    this.movedFromBuff = 0;
     this.consecutiveFailures = 0;
     this.lastSkipAt = null;
     this.lastSuccessAt = null;
@@ -46,12 +53,19 @@ class AccountProducer {
     this.lastBrowserRestartAt = null;
     this.browserRestarts = 0;
     this.onAccount = null;
+    // /buff co the chim lua dang ky dang chay: account se di vao bang buff thay vi pool.
+    this.onBuffClaim = null;
+    this.registering = false;
   }
 
-  /** Tao 1 tai khoan va luu vao DB. Tra ve account hoac null neu that bai. */
-  async step(index = 0) {
+  /**
+   * Tao 1 tai khoan va luu vao DB.
+   * target='main' -> bang /register; target='buff' -> bang rieng cho /buff.
+   */
+  async step(index = 0, target = 'main') {
     const mailbox = createMailbox({ ...this.mailboxCfg }, this.log);
     let email = mailbox.address || '(chua co email)';
+    this.registering = true;
     try {
       // Chromium co the crash (OOM / /dev/shm nho) trong luc server chay lien tuc.
       // Kiem tra va launch lai truoc moi lan tao tai khoan de khong fail hang loat.
@@ -62,13 +76,35 @@ class AccountProducer {
       email = created.address || email;
       const password = genPassword(this.passwordLength);
       const account = await this.registrar.registerOne({ email, password, mailbox });
-      await this.db.save(account);
+
+      // /buff da chim lua dang ky nay truoc luc submit -> luu vao bang buff,
+      // danh dau da dung cho invite va tra lai cho request dang doi.
+      if (account && account._buffInvite) {
+        const invite = account._buffInvite;
+        await this.db.save(account, { target: 'buff' });
+        if (typeof this.db.markBuffUsed === 'function') {
+          await this.db.markBuffUsed(account.email, invite);
+        }
+        this.createdForBuff++;
+        if (typeof this.onBuffClaim === 'function') {
+          try {
+            await this.onBuffClaim(account, invite);
+          } catch (claimErr) {
+            this.log(`[producer] khong tra duoc account cho /buff: ${claimErr.message}`);
+          }
+        }
+        this.log(`[producer] #${index + 1} ${email} bi /buff chim lua (invite=${invite}) -> bang buff`);
+        return account;
+      }
+
+      await this.db.save(account, { target });
       this.created++;
+      if (target === 'buff') this.createdForBuff++;
       this.consecutiveFailures = 0;
       this.lastSuccessAt = new Date().toISOString();
       this.lastError = null;
       this.lastErrorAt = null;
-      this.log(`[producer] #${index + 1} xong ${email} | tong thanh cong: ${this.created}`);
+      this.log(`[producer] #${index + 1} xong ${email} -> ${target === 'buff' ? 'buff' : 'pool'} | tong thanh cong: ${this.created}`);
       if (this.onAccount) {
         try {
           await this.onAccount(account);
@@ -85,6 +121,7 @@ class AccountProducer {
       this.log(`[producer] #${index + 1} that bai (${email}): ${err.message} (lien tiep: ${this.consecutiveFailures})`);
       return null;
     } finally {
+      this.registering = false;
       // OOM defense: dong context/page cu, mo context moi sau MOI account.
       // Browser duoc giu lai nen warmup worker khong bi anh huong.
       if (this.registrar && typeof this.registrar.recyclePage === 'function') {
@@ -97,7 +134,38 @@ class AccountProducer {
     }
   }
 
-  /** So account hien co trong pool (khong tinh account dang duoc tao). */
+  /**
+   * Dieu chuyen 2 chieu giua pool chinh va bang buff (truoc moi lan tao account):
+   * - pool chinh qua han -> sang buff (khong xoa)
+   * - pool chinh con cho trong -> keo account buff con han ve pool chinh
+   */
+  async reconcileTables() {
+    if (!this.db) return;
+    if (typeof this.db.moveExpiredToBuff === 'function') {
+      try {
+        const n = await this.db.moveExpiredToBuff(this.maxAgeSeconds);
+        if (n) {
+          this.movedToBuff += n;
+          this.log(`[producer] da chuyen ${n} account qua han sang buff`);
+        }
+      } catch (err) {
+        this.log(`[producer] khong chuyen duoc account sang buff: ${err.message}`);
+      }
+    }
+    if (typeof this.db.replenishFromBuff === 'function') {
+      try {
+        const n = await this.db.replenishFromBuff(this.maxAccounts, this.buffTtlDays);
+        if (n) {
+          this.movedFromBuff += n;
+          this.log(`[producer] da keo ${n} account tu buff sang pool chinh`);
+        }
+      } catch (err) {
+        this.log(`[producer] khong keo duoc account tu buff: ${err.message}`);
+      }
+    }
+  }
+
+  /** So account hien co trong pool chinh (khong tinh account dang duoc tao / bang buff). */
   async poolSize() {
     if (!this.db || typeof this.db.count !== 'function') return 0;
     try {
@@ -142,23 +210,23 @@ class AccountProducer {
     const restartInfo = [];
     if (this.restartEveryMs > 0) restartInfo.push(`moi ${Math.round(this.restartEveryMs / 60000)}p`);
     if (this.restartAfterFailures > 0) restartInfo.push(`sau ${this.restartAfterFailures} loi lien tiep`);
-    this.log(`[producer] bat dau (provider=${this.mailboxCfg.provider}, delay=${this.delayMs}ms, jitter=${this.jitterMs}ms, gioi han pool=${this.maxAccounts}, restart browser: ${restartInfo.join(', ') || 'tat'})`);
+    this.log(`[producer] bat dau (provider=${this.mailboxCfg.provider}, delay=${this.delayMs}ms, jitter=${this.jitterMs}ms, gioi han pool=${this.maxAccounts}, pool day -> ghi vao buff (han ${this.buffTtlDays} ngay), restart browser: ${restartInfo.join(', ') || 'tat'})`);
     while (this.running) {
+      // Chuyen qua han -> buff, va keo buff con han ve pool khi con cho.
+      await this.reconcileTables();
       const total = await this.poolSize();
-      if (total >= this.maxAccounts) {
+      const target = total >= this.maxAccounts ? 'buff' : 'main';
+      if (target === 'buff') {
         this.skipped++;
         this.lastSkipAt = new Date().toISOString();
-        this.log(`[producer] pool day ${total}/${this.maxAccounts} - tam dung, doi API lay mat account roi tao tiep`);
-        // Khong tao khi da day; kiem tra lai nhanh de phan ung ngay khi pool giam.
-        await sleep(Math.min(5000, Math.max(1000, this.delayMs)));
-        continue;
+        this.log(`[producer] pool day ${total}/${this.maxAccounts} - tao account moi vao bang buff`);
       }
       try {
         await this.maybeRestartBrowser();
       } catch (err) {
         this.log(`[producer] khong restart duoc browser: ${err.message}`);
       }
-      await this.step(index++);
+      await this.step(index++, target);
       if (!this.running) break;
       const wait = this.delayMs + Math.floor(Math.random() * this.jitterMs);
       if (wait > 0) {

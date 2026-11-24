@@ -2,7 +2,7 @@
 
 /**
  * Chay rieng producer 1 luong (khong can API server):
- *   node src/producer-cli.js --delay 15000
+ *   node src/producer-cli.js --delay 7000
  * Tai khoan duoc luu vao PostgreSQL de server /register lay dan.
  */
 
@@ -25,11 +25,16 @@ async function main() {
   const cfg = loadConfig();
   const producerCfg = cfg.server?.producer || {};
   const poolCfg = cfg.server?.pool || {};
+  const buffCfg = cfg.server?.buff || {};
+  const buffTtlDays = Math.max(1, Number(args['buff-ttl-days'] ?? buffCfg.ttlDays ?? 7) || 7);
   const dbCfg = {
     ...(cfg.database || {}),
     connectionString:
       args['db-url'] || cfg.database?.connectionString || process.env.DATABASE_URL || '',
-    table: args['db-table'] || cfg.database?.table || 'vsphone_accounts',
+    table: args['db-table'] || cfg.database?.table || 'vsphone_pool',
+    buffTable: args['buff-table'] || buffCfg.table || 'vsphone_buff',
+    buffUseTable: args['buff-use-table'] || buffCfg.useTable || 'vsphone_buff_use',
+    buffTtlDays,
   };
   const db = new AccountDB(dbCfg, console.log);
   await db.connect();
@@ -68,10 +73,12 @@ async function main() {
       ...(cfg.mailbox || {}),
       provider: 'inboxkitten',
     },
-    delayMs: Number(args.delay ?? producerCfg.delayMs ?? cfg.delayMs ?? 15000),
+    delayMs: Number(args.delay ?? producerCfg.delayMs ?? cfg.delayMs ?? 7000),
     jitterMs: Number(args.jitter ?? producerCfg.jitterMs ?? cfg.delayJitterMs ?? 0),
     passwordLength: cfg.passwordLength || 12,
     maxAccounts: Number(args['max-accounts'] ?? poolCfg.maxAccounts ?? 50),
+    maxAgeSeconds: Number(args['pool-max'] ?? poolCfg.maxAgeSeconds ?? 1800),
+    buffTtlDays,
     restartEveryMs,
     restartAfterFailures,
     log: console.log,

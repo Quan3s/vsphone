@@ -11,6 +11,12 @@
  *      Header: x-api-key: <key>   hoac   ?apikey=<key>
  *      ?format=raw  -> tra thang chuoi "email|password"
  *
+ *    GET/POST /buff?invite=<code>
+ *      Dang ky account MOI voi ?channel=<invite> -> VSPhone cong invite that.
+ *      Neu producer dang tao account cho pool, account do bi chiem luat cho buff.
+ *      Account luu vao BANG BUFF va danh dau da dung cho invite do.
+ *      (Che do --buff-mode=login chi login account co san, KHONG cong invite.)
+ *
  *    Lay tai khoan CU NHEST co tuoi >= 5p va con han >= 5p (tuoi <= 25p),
  *    tra ve dang `email|password`, XOA NGAY account do khoi DB.
  *    Account con han < 5p (25p-30p) KHONG lay, de den 30p bi cleanup xoa.
@@ -31,7 +37,8 @@ const path = require('path');
 const { VSPhoneRegistrar } = require('./registrar');
 const { AccountDB } = require('./db');
 const { AccountProducer } = require('./producer');
-const { parseArgs, sleep } = require('./util');
+const { createMailbox } = require('./mailbox');
+const { parseArgs, sleep, genPassword } = require('./util');
 
 const ROOT = path.resolve(__dirname, '..');
 const args = parseArgs(process.argv);
@@ -104,7 +111,7 @@ async function main() {
       : args.producer !== undefined
         ? !isFalse(args.producer)
         : (serverCfg.producer?.enabled ?? true);
-  const producerDelay = Number(args['producer-delay'] ?? serverCfg.producer?.delayMs ?? cfg.delayMs ?? 15000);
+  const producerDelay = Number(args['producer-delay'] ?? serverCfg.producer?.delayMs ?? cfg.delayMs ?? 7000);
   const producerJitter = Number(args['producer-jitter'] ?? serverCfg.producer?.jitterMs ?? 0);
   const mailboxProvider = args.provider || serverCfg.producer?.mailbox?.provider || 'inboxkitten';
   const restartEveryMs = Math.max(0, Number(
@@ -132,12 +139,29 @@ async function main() {
   const loginWindowMs = Number(args['login-window'] ?? serverCfg.multiLogin?.windowMs ?? 180000);
   let shuttingDown = false;
 
+  // ---- buff: /buff?invite=... dung account rieng trong bang buff (khong dung /register) ----
+  const buffCfg = serverCfg.buff || {};
+  const buffEnabled = args.buff !== undefined
+    ? !isFalse(args.buff)
+    : args['no-buff'] !== undefined
+      ? false
+      : buffCfg.enabled !== false;
+  const buffTtlDays = Math.max(1, Number(args['buff-ttl-days'] ?? buffCfg.ttlDays ?? 7) || 7);
+  const buffMaxAttempts = Math.max(1, Number(args['buff-attempts'] ?? buffCfg.maxAttempts ?? 1) || 1);
+  // register: dang ky account MOI voi channel=invite (cach duy nhat VSPhone cong invite).
+  // login: chi login account co san (de test, KHONG cong invite).
+  const buffMode = String(args['buff-mode'] || buffCfg.mode || 'register').toLowerCase();
+  const buffTimeoutMs = Math.max(60000, Number(args['buff-timeout'] ?? buffCfg.timeoutMs ?? 240000) || 240000);
+
   // ---- PostgreSQL ----
   const dbCfg = {
     ...(cfg.database || {}),
     connectionString:
       args['db-url'] || cfg.database?.connectionString || process.env.DATABASE_URL || '',
-    table: args['db-table'] || cfg.database?.table || 'vsphone_accounts',
+    table: args['db-table'] || cfg.database?.table || 'vsphone_pool',
+    buffTable: args['buff-table'] || buffCfg.table || cfg.database?.buffTable || 'vsphone_buff',
+    buffUseTable: args['buff-use-table'] || buffCfg.useTable || cfg.database?.buffUseTable || 'vsphone_buff_use',
+    buffTtlDays,
   };
   const db = new AccountDB(dbCfg, console.log);
   await db.connect();
@@ -160,6 +184,8 @@ async function main() {
     jitterMs: producerJitter,
     passwordLength: cfg.passwordLength || 12,
     maxAccounts,
+    maxAgeSeconds: maxAge,
+    buffTtlDays,
     restartEveryMs,
     restartAfterFailures,
     log: console.log,
@@ -208,6 +234,150 @@ async function main() {
     console.log(`[warmup] worker ${id} da dung`);
   }
 
+  // ---- buff worker ----
+  // Xep hang de khong mo qua nhieu dang ky/login cung luc.
+  let buffChain = Promise.resolve();
+  let buffWaiter = null; // { invite, resolve, timer } — request /buff dang doi producer
+
+  // Producer vua dang ky xong account bi /buff chim lua -> tra thang cho request.
+  producer.onBuffClaim = (account, invite) => {
+    if (!buffWaiter || buffWaiter.invite !== invite) return;
+    const waiter = buffWaiter;
+    buffWaiter = null;
+    clearTimeout(waiter.timer);
+    waiter.resolve({
+      ok: true,
+      invite,
+      email: account.email,
+      password: account.password || '',
+      passwd: account.password || '',
+      userId: account.userId || '',
+      userid: account.userId || '',
+      token: account.token || '',
+      mode: 'register',
+      reusedProducer: true,
+      apiCode: null,
+      attempt: 1,
+    });
+  };
+
+  /** Chim lua dang ky cua producer neu no chua submit /api/user/login. */
+  function claimProducerRegistration(invite) {
+    if (!producerEnabled || !producer.running || !producer.registering) return Promise.resolve(null);
+    if (registrar.submittingLogin) return Promise.resolve(null); // qua muon de doi channel
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (buffWaiter && buffWaiter.invite === invite) buffWaiter = null;
+        registrar.pendingBuffInvite = '';
+        resolve(null);
+      }, buffTimeoutMs);
+      buffWaiter = { invite, resolve, timer };
+      registrar.pendingBuffInvite = invite;
+      console.log(`[buff] invite=${invite} dang cho account producer dang tao (chiem luat)`);
+    });
+  }
+
+  /** Che do login account co san — KHONG cong invite, chi de test. */
+  async function doBuffLogin(invite) {
+    let lastError = 'khong con account buff san sang (con han hoac chua duoc buff cho invite nay)';
+    for (let attempt = 1; attempt <= buffMaxAttempts; attempt++) {
+      let session = null;
+      let picked = null;
+      try {
+        picked = await db.takeForBuff({ ttlDays: buffTtlDays, inviteCode: invite });
+        if (!picked) break;
+        session = await registrar.newLightSession(console.log);
+        const res = await session.loginExisting(
+          { email: picked.email, password: picked.password },
+          { channel: invite, timeoutMs: 120000 },
+        );
+        console.log(`[buff] invite=${invite} ${picked.email} login ok (code=${res.apiCode}, lan ${attempt})`);
+        return {
+          ok: true,
+          invite,
+          email: picked.email,
+          password: picked.password || '',
+          passwd: picked.password || '',
+          userId: picked.userId || res.userId || '',
+          userid: picked.userId || res.userId || '',
+          token: res.token || picked.token || '',
+          mode: 'login',
+          apiCode: res ? res.apiCode : null,
+          attempt,
+        };
+      } catch (err) {
+        lastError = err.message;
+        console.error(`[buff] invite=${invite} that bai (lan ${attempt}): ${err.message}`);
+        if (picked && picked.id) {
+          try {
+            await db.releaseBuffUse(picked.id, invite);
+          } catch (releaseErr) {
+            console.error(`[buff] khong huy reservation duoc: ${releaseErr.message}`);
+          }
+        }
+      } finally {
+        if (session) await session.closeContext();
+      }
+    }
+    return { ok: false, invite, error: lastError };
+  }
+
+  /** Che do DANG KY account moi voi channel=invite — VSPhone moi cong invite that. */
+  async function doBuffRegister(invite) {
+    const reused = await claimProducerRegistration(invite);
+    if (reused) return reused;
+
+    let lastError = '';
+    for (let attempt = 1; attempt <= buffMaxAttempts; attempt++) {
+      let session = null;
+      try {
+        await registrar.ensureAlive(console.log);
+        const mailbox = createMailbox({ ...regCfg.mailbox }, console.log);
+        await mailbox.create();
+        const password = genPassword(cfg.passwordLength || 12);
+        session = await registrar.newSession();
+        const account = await session.registerOne({
+          email: mailbox.address,
+          password,
+          mailbox,
+          channel: invite,
+        });
+        await db.save(account, { target: 'buff' });
+        await db.markBuffUsed(account.email, invite);
+        console.log(`[buff] invite=${invite} dang ky moi ${account.email} thanh cong (lan ${attempt})`);
+        return {
+          ok: true,
+          invite,
+          email: account.email,
+          password: account.password || '',
+          passwd: account.password || '',
+          userId: account.userId || '',
+          userid: account.userId || '',
+          token: account.token || '',
+          mode: 'register',
+          apiCode: null,
+          attempt,
+        };
+      } catch (err) {
+        lastError = err.message;
+        console.error(`[buff] invite=${invite} dang ky that bai (lan ${attempt}): ${err.message}`);
+      } finally {
+        if (session) await session.closeContext();
+      }
+    }
+    return { ok: false, invite, error: lastError };
+  }
+
+  async function doBuff(invite) {
+    return buffMode === 'login' ? doBuffLogin(invite) : doBuffRegister(invite);
+  }
+
+  function queueBuff(invite) {
+    const job = buffChain.then(() => doBuff(invite), () => doBuff(invite));
+    buffChain = job.catch(() => {});
+    return job;
+  }
+
   // ---- HTTP server ----
   const server = http.createServer(async (req, res) => {
     const url = req.url || '/';
@@ -237,6 +407,9 @@ async function main() {
               }
             : 'off',
           warmup: { enabled: multiLogin, queued: warmupQueue.length },
+          buff: buffEnabled
+            ? { enabled: true, ttlDays: buffTtlDays, ...(await db.buffStats({ ttlDays: buffTtlDays })) }
+            : { enabled: false },
           browser: {
             healthy: typeof registrar.isHealthy === 'function' ? registrar.isHealthy() : null,
             relaunches: registrar.relaunchCount || 0,
@@ -250,6 +423,26 @@ async function main() {
             takeMaxAgeSeconds: takeMaxAge,
           },
         });
+      }
+
+      // /buff: dung account rieng trong bang buff (KHONG doc public.vsphone_pool).
+      if (pathname === '/buff') {
+        if (!buffEnabled) {
+          return send(res, 503, { ok: false, error: 'buff bi tat (--no-buff / server.buff.enabled=false)' });
+        }
+        const key = req.headers['x-api-key'] || query.apikey || query.apiKey || '';
+        if (apiKeys.size > 0 && !apiKeys.has(key)) {
+          return send(res, 401, { ok: false, error: 'invalid api key' });
+        }
+        const invite = String(query.invite || query.code || '').trim();
+        if (!invite) {
+          return send(res, 400, { ok: false, error: 'thieu invite (vd: /buff?invite=ABC)' });
+        }
+        const result = await queueBuff(invite);
+        if (!result.ok) {
+          return send(res, 503, { ok: false, invite, error: result.error });
+        }
+        return send(res, 200, result);
       }
 
       if (!['/register', '/account', '/pool/account'].includes(pathname)) {
@@ -271,7 +464,9 @@ async function main() {
       }
 
       enqueueWarmup(account);
-      const pair = `${account.email}|${account.password}`;
+      const token = account.token || '';
+      const userId = account.userId || '';
+      const pair = `${account.email}|${account.password}|${userId}|${token}`;
       if (query.format === 'raw' || query.raw === '1') {
         return sendText(res, 200, pair + '\n');
       }
@@ -280,8 +475,10 @@ async function main() {
         account: pair,
         email: account.email,
         password: account.password,
-        token: account.token,
-        userId: account.userId,
+        passwd: account.password,
+        userId,
+        userid: userId,
+        token,
         createdAt: account.createdAt,
       });
     } catch (err) {
@@ -299,6 +496,7 @@ async function main() {
       : 'restart browser tat';
     console.log(`[server] producer: ${producerEnabled ? `bat (inboxkitten, nghi ${producerDelay}ms, dung khi pool day ${maxAccounts}, ${restartDesc})` : 'tat (--no-producer)'}`);
     console.log(`[server] multi-login: ${multiLogin ? `bat (${loginWorkers} worker, han ${loginWindowMs}ms)` : 'tat (them --multi-login de bat)'}`);
+    console.log(`[server] buff: ${buffEnabled ? `bat (/buff?invite=..., che do ${buffMode}, bang ${dbCfg.buffTable}, han ${buffTtlDays} ngay, khong cap; uu tien dung account producer dang tao)` : 'tat'}`);
   });
 
   // Dinh ky don dep account qua lu ngay ca khi khong co request nao.

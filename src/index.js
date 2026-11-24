@@ -95,7 +95,7 @@ async function main() {
 
   const count = Number(args.count || cfg.count || 1);
   const headless = args.headless ? true : args.headed ? false : !!cfg.headless;
-  const delayMs = Number(args.delay ?? cfg.delayMs ?? 15000);
+  const delayMs = Number(args.delay ?? cfg.delayMs ?? 7000);
   const delayJitter = Number(args.jitter ?? cfg.delayJitterMs ?? 10000);
   const password = args.password || null;
   const outDir = path.resolve(ROOT, args.out || cfg.output?.dir || 'output');
@@ -135,7 +135,7 @@ async function main() {
   const dbCfg = {
     ...(cfg.database || {}),
     connectionString: args['db-url'] || cfg.database?.connectionString || process.env.DATABASE_URL || '',
-    table: args['db-table'] || cfg.database?.table || 'vsphone_accounts',
+    table: args['db-table'] || cfg.database?.table || 'vsphone_pool',
   };
   const useDb = !!args.db || !!dbCfg.enabled || !!dbCfg.connectionString;
 
