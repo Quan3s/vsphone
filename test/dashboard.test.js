@@ -7,6 +7,9 @@
 const assert = require('assert');
 const http = require('http');
 
+// Kiem tra thu tu restart: dong browser truoc khi doi producer dung hẳn.
+const restartOrder = [];
+
 // --- logbus: ring buffer + dinh dang ---
 const logbus = require('../src/logbus');
 logbus.clear();
@@ -69,7 +72,7 @@ class FakeRegistrar {
     this.resetCalls = 0;
   }
   isHealthy() { return true; }
-  async reset() { this.resetCalls++; this.pendingBuffInvite = ''; }
+  async reset() { this.resetCalls++; this.pendingBuffInvite = ''; restartOrder.push('reset'); }
   async close() {}
   async loginExisting() { return { apiCode: 200, token: 't' }; }
   async logout() {}
@@ -99,9 +102,17 @@ class FakeProducer {
   }
   stop() {
     this.running = false;
-    if (this._resolve) { this._resolve(true); this._resolve = null; }
+    // Mo phong step dang chay: phai mot luc nua moi thuc su dung.
+    if (this._resolve) {
+      const resolve = this._resolve;
+      this._resolve = null;
+      setTimeout(() => resolve(true), 10);
+    }
   }
-  waitUntilStopped() { return this._stopped; }
+  waitUntilStopped() {
+    restartOrder.push('wait');
+    return this._stopped;
+  }
   async recyclePage() {}
   async relaunch() { return false; }
 }
@@ -184,6 +195,11 @@ const json = (r) => JSON.parse(r.body);
   }));
   assert.strictEqual(restarted.ok, true, restarted.error || 'restart that bai');
   assert.strictEqual(restarted.count, 1);
+  assert.ok(restarted.elapsedMs >= 10, 'restart phai doi step cu ket thuc, khong duoc tra ve ngay');
+  assert.ok(
+    restartOrder.indexOf('reset') >= 0 && restartOrder.indexOf('reset') < restartOrder.indexOf('wait'),
+    'phai dong browser truoc khi doi producer dung',
+  );
 
   const health1 = json(await call('/health'));
   assert.strictEqual(health1.restart.count, 1);

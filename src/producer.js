@@ -61,9 +61,9 @@ class AccountProducer {
     this._resolveStopped = null;
   }
 
-  /** Promise resolved ngay sau khi runForever() ket thuc (de restart khong chong lan). */
+  /** Promise resolved sau khi vong lap VA step dang chay ket thuc that su. */
   waitUntilStopped(timeoutMs = 180000) {
-    if (!this._stoppedPromise || this.running === false) return Promise.resolve(true);
+    if (!this._stoppedPromise) return Promise.resolve(true);
     return Promise.race([
       this._stoppedPromise,
       new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs)),
@@ -102,6 +102,14 @@ class AccountProducer {
       const password = genPassword(this.passwordLength);
       const account = await this.registrar.registerOne({ email, password, mailbox });
 
+      // Restart co can goi stop() trong luc dang dang nhap bang API thuan
+      // (khong bi dong browser). Khong luu account cua generation cu.
+      // (_stoppedPromise !== null nghia la step duoc goi tu runForever that.)
+      if (this._stoppedPromise && !this.running) {
+        this.log(`[producer] #${index + 1} bo qua ${email} vi producer dang dung`);
+        return null;
+      }
+
       // /buff da chim lua dang ky nay truoc luc submit -> luu vao bang buff,
       // danh dau da dung cho invite va tra lai cho request dang doi.
       if (account && account._buffInvite) {
@@ -139,6 +147,11 @@ class AccountProducer {
       }
       return account;
     } catch (err) {
+      if (this._stoppedPromise && !this.running) {
+        // Loi do restart chu dong dong browser / abort request -> khong tinh la failure.
+        this.log(`[producer] #${index + 1} bi ngat vi dang dung: ${err.message}`);
+        return null;
+      }
       this.failed++;
       this.consecutiveFailures++;
       this.lastError = err.message;
@@ -239,7 +252,7 @@ class AccountProducer {
 
   /** Chay vo han cho den khi goi stop(). Pool chi duoc co toi da maxAccounts. */
   async runForever() {
-    if (this.running) return;
+    if (this.running || this._stoppedPromise) return;
     this.running = true;
     this._stoppedPromise = new Promise((resolve) => { this._resolveStopped = resolve; });
     this.lastBrowserRestartAt = Date.now();
@@ -248,43 +261,43 @@ class AccountProducer {
     if (this.restartEveryMs > 0) restartInfo.push(`moi ${Math.round(this.restartEveryMs / 60000)}p`);
     if (this.restartAfterFailures > 0) restartInfo.push(`sau ${this.restartAfterFailures} loi lien tiep`);
     this.log(`[producer] bat dau (provider=${this.mailboxCfg.provider}, delay=${this.delayMs}ms, jitter=${this.jitterMs}ms, gioi han pool=${this.maxAccounts}, pool day -> ghi vao buff (han ${this.buffTtlDays} ngay), restart browser: ${restartInfo.join(', ') || 'tat'})`);
-    while (this.running) {
-      // Chuyen qua han -> buff, va keo buff con han ve pool khi con cho.
-      await this.reconcileTables();
-      const total = await this.poolSize();
-      const target = total >= this.maxAccounts ? 'buff' : 'main';
-      if (target === 'buff') {
-        this.skipped++;
-        this.lastSkipAt = new Date().toISOString();
-        this.log(`[producer] pool day ${total}/${this.maxAccounts} - tao account moi vao bang buff`);
+    try {
+      while (this.running) {
+        // Chuyen qua han -> buff, va keo buff con han ve pool khi con cho.
+        await this.reconcileTables();
+        const total = await this.poolSize();
+        const target = total >= this.maxAccounts ? 'buff' : 'main';
+        if (target === 'buff') {
+          this.skipped++;
+          this.lastSkipAt = new Date().toISOString();
+          this.log(`[producer] pool day ${total}/${this.maxAccounts} - tao account moi vao bang buff`);
+        }
+        try {
+          await this.maybeRestartBrowser();
+        } catch (err) {
+          this.log(`[producer] khong restart duoc browser: ${err.message}`);
+        }
+        await this.step(index++, target);
+        if (!this.running) break;
+        const wait = this.delayMs + Math.floor(Math.random() * this.jitterMs);
+        if (wait > 0) {
+          this.log(`[producer] nghi ${Math.round(wait / 1000)}s truoc tai khoan tiep theo...`);
+          await this.sleepWhileRunning(wait);
+        }
       }
-      try {
-        await this.maybeRestartBrowser();
-      } catch (err) {
-        this.log(`[producer] khong restart duoc browser: ${err.message}`);
+    } finally {
+      this.log('[producer] da dung');
+      if (this._resolveStopped) {
+        this._resolveStopped(true);
+        this._resolveStopped = null;
       }
-      await this.step(index++, target);
-      if (!this.running) break;
-      const wait = this.delayMs + Math.floor(Math.random() * this.jitterMs);
-      if (wait > 0) {
-        this.log(`[producer] nghi ${Math.round(wait / 1000)}s truoc tai khoan tiep theo...`);
-        await this.sleepWhileRunning(wait);
-      }
-    }
-    this.log('[producer] da dung');
-    if (this._resolveStopped) {
-      this._resolveStopped(true);
-      this._resolveStopped = null;
+      this._stoppedPromise = null;
     }
   }
 
   stop() {
+    // Khong resolve _stoppedPromise o day: phai doi step dang chay ket thuc that su.
     this.running = false;
-    // Phong hop dong runForever() thoat vi loi truoc khi kip resolve.
-    if (this._resolveStopped) {
-      this._resolveStopped(true);
-      this._resolveStopped = null;
-    }
   }
 }
 
