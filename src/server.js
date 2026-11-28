@@ -441,10 +441,8 @@ async function main() {
     const label = String(reason || 'manual').slice(0, 120);
     console.log(`[restart] bat dau (ly do: ${label})`);
     try {
-      // 1) Dung producer, doi vong lap cu ket thuc (khong doi het delay).
+      // 1) Gui lenh dung producer. Khong resolve ngay: con doi step dang chay.
       producer.stop();
-      const stopped = await withTimeout(producer.waitUntilStopped(), 180000);
-      if (!stopped) console.warn('[restart] producer khong kip dung sau 180s, van tiep tuc');
 
       // 2) Dung warmup worker cu (generation khong con khop -> tu thoat).
       workerGeneration += 1;
@@ -457,12 +455,25 @@ async function main() {
       }
       registrar.pendingBuffInvite = '';
 
-      // 4) Dong browser, xoa hang doi va reset chuoi buff.
-      await registrar.reset();
+      // 4) Dong browser NGAY de moi thao tac page/context dang chay bi abort.
+      //    Luu y: phai lam truoc waitUntilStopped, neu khong step cu the tiep tuc
+      //    va luu account sau khi dashboard da bao "hoan tat".
+      const oldRegistrar = registrar;
+      try {
+        await oldRegistrar.reset();
+      } catch (err) {
+        console.warn(`[restart] khong dong duoc browser cu: ${err.message}`);
+      }
+
+      // 5) Doi vong lap cu ket thuc that su (step dang chay cung phai thoat).
+      const stopped = await withTimeout(producer.waitUntilStopped(), 180000);
+      if (!stopped) console.warn('[restart] producer khong kip dung sau 180s, van tiep tuc');
+
+      // 6) Xoa hang doi va reset chuoi buff.
       warmupQueue.length = 0;
       buffChain = Promise.resolve();
 
-      // 5) Tao lai registrar + producer va khoi dong lai tu dau.
+      // 7) Tao lai registrar + producer va khoi dong lai tu dau.
       registrar = await createRegistrar();
       producer = createProducer();
       if (producerEnabled) {

@@ -608,10 +608,18 @@ class VSPhoneRegistrar {
     await page.route(pattern, async (route) => {
       let json = null;
       try {
+        // Cho SDK Aliyun chot verifyParam truoc khi gui 1 doanh. 2019 da duoc
+        // ghi nhan la do goi som sau khi slider "PASSED".
+        const settleMs = Math.max(0, Number(this.cfg.smsSendDelayMs) || 250);
+        if (settleMs) await sleep(settleMs);
         // Gi nguyen headers/body/cookie cua browser de server verify captcha hop le.
         const response = await route.fetch({ timeout: 60000 });
         const text = await response.text();
-        try { json = JSON.parse(text); } catch (_) { /* giu text de debug */ }
+        try { json = JSON.parse(text); } catch (_) { /* xu ly ben duoi */ }
+        if (!json || typeof json !== 'object') {
+          json = { code: 0, msg: 'smsSend tra response rong/khong hop le', raw: String(text).slice(0, 200) };
+          log(`[api] ${json.msg}: ${json.raw}`);
+        }
         await route.fulfill({ response, body: text });
       } catch (err) {
         log(`[api] smsSend that bai: ${err.message}`);

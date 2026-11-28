@@ -55,10 +55,10 @@ const { AccountProducer } = require('../src/producer');
     db: {
       count: async () => {
         countCalls++;
-        if (countCalls === 1) producer.stop();
         return 50;
       },
-      save: async (_account, opts) => { saveTarget = opts.target; return true; },
+      // Dung sau khi da luu de test van kiem tra duoc target cua lan cuoi.
+      save: async (_account, opts) => { saveTarget = opts.target; producer.stop(); return true; },
     },
     maxAccounts: 50,
     delayMs: 1,
