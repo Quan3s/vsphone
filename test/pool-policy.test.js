@@ -26,7 +26,7 @@ const { AccountProducer } = require('../src/producer');
 
   const acc = await db.takeOne({ minAgeSeconds: 300, maxAgeSeconds: 1800, minRemainingSeconds: 300 });
   assert.strictEqual(acc.email, 'old@inboxkitten.com');
-  const takeQuery = calls.find((c) => /WITH picked AS/i.test(c.sql));
+  const takeQuery = calls.filter((c) => /WITH picked AS/i.test(c.sql)).pop();
   assert.ok(takeQuery, 'phai co query lay account');
   assert.match(takeQuery.sql, /ORDER BY created_at ASC/);
   assert.deepStrictEqual(takeQuery.params, [300, 1500]);
@@ -42,28 +42,33 @@ const { AccountProducer } = require('../src/producer');
   const stats = await statsDb.stats({ minAgeSeconds: 300, maxAgeSeconds: 1800, minRemainingSeconds: 300 });
   assert.deepStrictEqual(stats, { total: 10, ready: 5, fresh: 2, expiring: 2, stale: 1 });
 
-  // --- producer: pool day (50) thi khong tao tiep ---
+  // --- producer: pool day (50) thi tao account moi vao bang buff ---
   let producer;
   let countCalls = 0;
+  let saveTarget = null;
   producer = new AccountProducer({
     registrar: {
       ensureAlive: async () => {},
-      registerOne: async () => { throw new Error('khong duoc goi khi pool day'); },
+      registerOne: async () => ({ email: 'buff@inboxkitten.com', password: 'pw' }),
+      recyclePage: async () => {},
     },
     db: {
       count: async () => {
         countCalls++;
-        if (countCalls === 2) producer.stop();
+        if (countCalls === 1) producer.stop();
         return 50;
       },
+      save: async (_account, opts) => { saveTarget = opts.target; return true; },
     },
     maxAccounts: 50,
     delayMs: 1,
     log: () => {},
   });
   await producer.runForever();
-  assert.strictEqual(producer.created, 0);
-  assert.strictEqual(producer.skipped, 2);
+  assert.strictEqual(producer.created, 1);
+  assert.strictEqual(producer.createdForBuff, 1);
+  assert.strictEqual(saveTarget, 'buff');
+  assert.ok(producer.skipped >= 1);
   assert.ok(producer.lastSkipAt);
 
   console.log('pool-policy: OK');

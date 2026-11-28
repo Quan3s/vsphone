@@ -2,7 +2,19 @@
 
 Tool tự động đăng ký tài khoản trên **cloud.vsphone.com** (VSPhone – cloud phone Android).
 
-## Chế độ Pool (khuyến dùng) — server trả account `email|password`
+## Luồng Hybrid (mặc định)
+
+`hybrid: true` trong `config.json` (có thể tắt bằng `"hybrid": false` để quay lại full-browser):
+
+- `checkEmail`, `smsSend`, `login` gọi **trực tiếp API** `https://api.vsphone.com/vsphone`;
+- browser **chỉ bật khi cần giải captcha Aliyun**, lấy `captchaVerifyParam` rồi đóng context;
+- login bằng mật khẩu (warmup, `/buff?...&mode=login`) **không dùng browser**;
+- vẫn đi qua captcha/risk gate của server: nếu VSPhone yêu cầu captcha, tool chạy solver thật và gửi `captchaVerifyParam` hợp lệ;
+- response login API đã có `token` và `userId` nên không cần đọc `localStorage`.
+
+Kết quả đăng ký trả về: `email`, `password`/`passwd`, `userId`/`userid`, `token`.
+
+## Chế độ Pool (khuyến dùng) — server trả account `email|password|userId|token`
 
 Khác với chế độ cũ (mỗi request API tự đăng ký một account), chế độ Pool tách làm 2 phần:
 
@@ -13,7 +25,7 @@ Khác với chế độ cũ (mỗi request API tự đăng ký một account), c
    - lấy account **cũ nhất** (`ORDER BY created_at ASC`), **không lấy account mới**;
    - account phải **đã tạo ≥ 5 phút** VÀ **còn hạn ≥ 5 phút** (tuổi ≤ 25 phút nếu `maxAge = 30p`);
    - account **còn hạn < 5 phút** (tuổi 25–30p) **không được lấy** — cứ để đến 30p rồi bị cleanup xoá;
-   - trả về chuỗi `email|password`;
+   - trả về chuỗi `email|password|userId|token`;
    - **xoá ngay account đó khỏi DB** (tránh 2 request lấy trùng);
    - account **> 30 phút** tự động bị xoá (mỗi lần gọi API + mỗi phút).
 
@@ -30,14 +42,93 @@ npm run start:producer -- --delay 15000
 
 # lấy account (cần apiKey trong config.server.apiKeys hoặc API_KEYS env)
 curl -H "x-api-key: changeme-key-1" http://localhost:3000/register
-# => {"ok":true,"account":"abc123@inboxkitten.com|Pass@123", ...}
+# => {"ok":true,"account":"abc123@inboxkitten.com|Pass@123|62202793|zmnRc187...","email":"...","passwd":"...","userid":"62202793","token":"zmnRc187...", ...}
 
-# trả thẳng chuỗi email|password
+# trả thẳng chuỗi email|password|userId|token
 curl -H "x-api-key: changeme-key-1" "http://localhost:3000/register?format=raw"
 
 # xem trạng thái producer / pool
 curl http://localhost:3000/health
 ```
+
+## Dashboard + nút Restart
+
+Mở **`http://<host>:<port>/`** (hoặc `/dashboard`) trong trình duyệt để xem:
+
+- trạng thái producer (running, created/failed, lỗi gần nhất, số lần restart browser);
+- pool `/register` (total/ready/fresh/expiring/stale), buff, browser (healthy, RSS…);
+- **log gần đây** (ring buffer 800 dòng, lấy qua `GET /logs?lines=150`).
+
+Nhập API key vào ô trên cùng (hoặc mở `?apikey=<key>` — key được lưu trong `localStorage`), rồi bấm **“Restart từ đầu”** → xác nhận. Hệ thống sẽ:
+
+1. `stop()` producer và đợi vòng lặp cũ kết thúc (không đợi hết delay);
+2. tăng generation để warmup worker cũ tự thoát;
+3. huỷ request `/buff` đang chờ, xoá hàng đợi warmup/buff;
+4. đóng browser (`registrar.reset()`) và reset bộ đếm;
+5. tạo lại registrar + producer, chạy producer/worker lại từ đầu.
+
+Account đã lưu trong PostgreSQL **không bị xoá**. Trạng thái restart có trong `/health`:
+
+```json
+"restart": { "count": 1, "lastAt": "...", "lastReason": "dashboard", "restarting": false, "lastError": null }
+```
+
+Endpoint tương đương (dùng API key):
+
+```bash
+curl -X POST -H "x-api-key: changeme-key-1" -H 'Content-Type: application/json' \
+  -d '{"reason":"dashboard"}' http://localhost:3000/restart
+```
+
+## Buff invite — bảng riêng `/buff?invite=<code>`
+
+Chế độ buff dùng **bảng riêng** `public.vsphone_buff`, **không đọc/ghi** `public.vsphone_pool` (bảng đó chỉ dành cho `/register`).
+
+```bash
+curl -H "x-api-key: changeme-key-1" "http://localhost:3000/buff?invite=ABC"
+# => {"ok":true,"invite":"ABC","email":"...","mode":"register","reusedProducer":false,"attempt":1}
+curl http://localhost:3000/health   # xem buff: {total, valid, expired, used, ttlDays}
+```
+
+> **Quan trọng:** VSPhone chỉ cộng invite khi **đăng ký tài khoản MỚI** với `?channel=<code>`
+> (site lưu channel vào localStorage, chuyển form sang chế độ REGISTER, gửi channel trong
+> header + body `/api/user/login` với `loginType=0`). Login account cũ **không cộng invite**,
+> dù có truyền `channel`. Vì vậy chế độ mặc định của `/buff` là **`register`**.
+
+Luồng:
+
+1. `/buff?invite=X` **đăng ký account mới** với `?channel=X` → VSPhone ghi nhận invite.
+2. Nếu producer đang đăng ký account cho `vsphone_pool` và **chưa submit** `/api/user/login`,
+   `/buff` sẽ **chiếm luôn account đang tạo đó**: inject `X` vào channel của request, lưu vào
+   `vsphone_buff` và trả về request (`reusedProducer: true`). Không tốn thêm 1 lần captcha.
+3. Account được lưu vào `vsphone_buff` và **đánh dấu đã dùng cho đúng invite** trong
+   `vsphone_buff_use` (`UNIQUE(account_id, invite_code)`) → invite `X` không dùng lại account này.
+4. Account hết hạn (> 7 ngày) **vẫn giữ lại trong bảng buff**, không xoá, chỉ bị loại khỏi kết quả.
+   Bảng buff **không cap số lượng**, **không có ngưỡng ready 5 phút**.
+5. Producer vẫn là **1 luồng duy nhất**:
+   - pool `vsphone_pool` chưa đầy → tạo account vào pool `/register`;
+   - pool **đầy 50** → account mới ghi thẳng vào `vsphone_buff`;
+   - account pool **quá 30 phút** → **chuyển sang `vsphone_buff`** thay vì xoá;
+   - pool chưa đầy + buff còn account ≤ 7 ngày → **kéo ngược về pool**, reset `created_at`.
+
+Chế độ `--buff-mode=login` chỉ login account có sẵn trong buff (**KHÔNG cộng ngọc**, dùng để test).
+
+Cấu hình trong `config.json`:
+
+| Khoá | Mặc định | Ý nghĩa |
+|---|---|---|
+| `server.buff.enabled` | `true` | bật/tắt endpoint (CLI: `--buff` / `--no-buff`) |
+| `server.buff.table` | `vsphone_buff` | bảng buff |
+| `server.buff.useTable` | `vsphone_buff_use` | bảng đánh dấu account đã buff cho invite |
+| `server.buff.ttlDays` | `7` | hạn account trong buff (CLI: `--buff-ttl-days`) |
+| `server.buff.maxAttempts` | `1` | số lần thử lại nếu đăng ký fail (CLI: `--buff-attempts`) |
+| `server.buff.mode` | `register` | `register` = cộng invite thật; `login` = chỉ login account cũ |
+| `server.buff.timeoutMs` | `240000` | thời gian chờ account producer đang tạo (CLI: `--buff-timeout`) |
+| `database.table` | `vsphone_pool` | bảng pool `/register` |
+
+CLI flags: `--buff-mode register|login`, `--buff-timeout <ms>`.
+
+> `/buff` dùng chung browser headless với producer/warmup nhưng mỗi request mở context riêng và được xếp hàng tuần tự để tránh quá tải.
 
 ### Multi-login (flag, mặc định tắt)
 
@@ -54,6 +145,9 @@ node src/server.js --multi-login --login-workers 4 --login-window 180000
 | `--no-producer` | – | tắt producer trong server (dùng khi chạy producer riêng) |
 | `--producer-delay ms` | `15000` | nghỉ giữa 2 lần tạo account |
 | `--producer-jitter ms` | `0` | ngẫu nhiên cộng thêm vào delay |
+| `--restart-every-minutes N` | `120` | khởi động lại browser định kỳ mỗi N phút (0 = tắt) để tránh captcha fail liên tục khi chạy lâu |
+| `--restart-every-ms N` | `7200000` | như trên nhưng tính bằng mili-giây |
+| `--restart-after-failures N` | `5` | khởi động lại browser sau N lần tạo tài khoản thất bại liên tiếp (0 = tắt) |
 | `--provider P` | `inboxkitten` | provider lấy mail (mặc định inboxkitten) |
 | `--pool-min N` | `300` | tuổi tối thiểu (giây = 5 phút) để API lấy account |
 | `--pool-max N` | `1800` | tuổi tối đa (giây = 30 phút); account cũ hơn bị xoá |
@@ -63,7 +157,10 @@ node src/server.js --multi-login --login-workers 4 --login-window 180000
 | `--login-workers N` | `2` | số browser worker |
 | `--login-window ms` | `180000` | hạn xử lý (3 phút), quá hạn thì bỏ qua |
 | `--db-url URL` | `DATABASE_URL` | connection string PostgreSQL |
-| `--db-table T` | `vsphone_accounts` | tên bảng pool |
+| `--db-table T` | `vsphone_pool` | tên bảng pool `/register` |
+| `--buff` / `--no-buff` | on | bật/tắt endpoint `/buff` |
+| `--buff-ttl-days N` | `7` | hạn account trong bảng buff |
+| `--buff-attempts N` | `1` | số account thử lại khi login buff fail |
 | `--port N` | `3000` | port lắng nghe |
 
 ## Flow tool thực hiện (đúng theo API thật của VSPhone)
@@ -74,7 +171,7 @@ node src/server.js --multi-login --login-workers 4 --login-window 180000
 | 2 | Bấm **Get code** → mở popup captcha Aliyun → solver tự kéo slider | `POST /api/sms/smsSend` (`smsType=2`) |
 | 3 | Tự động đọc mã 6 số trong email (mailbox tạm) | inboxkitten / mail.tm / GuerrillaMail |
 | 4 | Điền mã + mật khẩu → **Register and log in** | `POST /api/user/login` (`loginType=0`, `password=md5`) |
-| 5 | Lưu `email\|mk` ra file + PostgreSQL | `output/accounts.txt`, bảng `vsphone_accounts` |
+| 5 | Lưu `email\|mk` ra file + PostgreSQL | `output/accounts.txt`, bảng `vsphone_pool` |
 
 > **Về captcha:** VSPhone dùng **slider puzzle của Aliyun** (`SceneId 5jvar3wp`, vùng `sgp`) và bắt buộc có nó mới gửi được mã.
 > Tool đã **ghép solver** từ repo `vlolhaha/vmos` (`lib/aliyun-captcha.js`), port sang Playwright:
@@ -137,7 +234,7 @@ Trong lúc chạy, cửa sổ Chromium sẽ mở ra và tự động:
 | `--out DIR` | `output` | thư mục lưu kết quả |
 | `--db` | off | bật lưu PostgreSQL |
 | `--db-url URL` | env `DATABASE_URL` | connection string |
-| `--db-table T` | `vsphone_accounts` | tên bảng (tự tạo nếu chưa có) |
+| `--db-table T` | `vsphone_pool` | tên bảng (tự tạo nếu chưa có) |
 | `--manual` | off | tắt solver, tự kéo slider tay |
 | `--no-auto-captcha` | off | alias của `--manual` |
 | `--pow-delay ms` | `6000` | chờ POW/risk engine trước khi kéo slider |
@@ -199,7 +296,7 @@ Bật bằng `--db` + `--db-url` (hoặc đặt env `DATABASE_URL`, hoặc `data
 Bảng tự tạo nếu chưa có, `email` là UNIQUE và insert trùng sẽ UPDATE:
 
 ```sql
-CREATE TABLE IF NOT EXISTS vsphone_accounts (
+CREATE TABLE IF NOT EXISTS vsphone_pool (
   id         BIGSERIAL PRIMARY KEY,
   email      TEXT NOT NULL UNIQUE,
   password   TEXT,
@@ -208,10 +305,29 @@ CREATE TABLE IF NOT EXISTS vsphone_accounts (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Bảng riêng cho /buff (tự tạo khi server khởi động).
+CREATE TABLE IF NOT EXISTS vsphone_buff (
+  id         BIGSERIAL PRIMARY KEY,
+  email      TEXT NOT NULL UNIQUE,
+  password   TEXT,
+  token      TEXT,
+  user_id    BIGINT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS vsphone_buff_use (
+  id          BIGSERIAL PRIMARY KEY,
+  account_id  BIGINT NOT NULL,
+  invite_code TEXT NOT NULL,
+  used_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (account_id, invite_code)
+);
 ```
 
 ```bash
-psql -d vsphone -c "SELECT id,email,password,user_id FROM vsphone_accounts ORDER BY id DESC;"
+psql -d vsphone -c "SELECT id,email,user_id FROM vsphone_pool ORDER BY id DESC;"
+psql -d vsphone -c "SELECT id,email,created_at FROM vsphone_buff ORDER BY created_at ASC;"
 ```
 
 ## Rate-limit

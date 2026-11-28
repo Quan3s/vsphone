@@ -2,10 +2,11 @@
   "loginUrl": "https://cloud.vsphone.com/login",
   "count": 5,
   "parallel": 1,
-  "delayMs": 15000,
+  "delayMs": 7000,
   "delayJitterMs": 10000,
   "headless": false,
   "slowMo": 0,
+  "hybrid": true,
   "captchaTimeoutMs": 300000,
   "mailTimeoutMs": 180000,
   "autoCaptcha": true,
@@ -29,7 +30,9 @@
   "database": {
     "enabled": false,
     "connectionString": "",
-    "table": "vsphone_pool"
+    "table": "vsphone_pool",
+    "buffTable": "vsphone_buff",
+    "buffUseTable": "vsphone_buff_use"
   },
   "output": {
     "dir": "output",
@@ -50,8 +53,10 @@
     },
     "producer": {
       "enabled": true,
-      "delayMs": 15000,
+      "delayMs": 7000,
       "jitterMs": 0,
+      "restartEveryMinutes": 120,
+      "restartAfterFailures": 5,
       "mailbox": {
         "provider": "inboxkitten"
       }
@@ -60,6 +65,15 @@
       "enabled": true,
       "workers": 1,
       "windowMs": 180000
+    },
+    "buff": {
+      "enabled": true,
+      "table": "vsphone_buff",
+      "useTable": "vsphone_buff_use",
+      "ttlDays": 7,
+      "maxAttempts": 1,
+      "mode": "register",
+      "timeoutMs": 240000
     }
   }
 }

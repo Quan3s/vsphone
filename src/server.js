@@ -11,6 +11,12 @@
  *      Header: x-api-key: <key>   hoac   ?apikey=<key>
  *      ?format=raw  -> tra thang chuoi "email|password"
  *
+ *    GET/POST /buff?invite=<code>
+ *      Dang ky account MOI voi ?channel=<invite> -> VSPhone cong invite that.
+ *      Neu producer dang tao account cho pool, account do bi chiem luat cho buff.
+ *      Account luu vao BANG BUFF va danh dau da dung cho invite do.
+ *      (Che do --buff-mode=login chi login account co san, KHONG cong invite.)
+ *
  *    Lay tai khoan CU NHEST co tuoi >= 5p va con han >= 5p (tuoi <= 25p),
  *    tra ve dang `email|password`, XOA NGAY account do khoi DB.
  *    Account con han < 5p (25p-30p) KHONG lay, de den 30p bi cleanup xoa.
@@ -25,13 +31,18 @@
  *    vong 3p de sinh multi-progress.
  */
 
+const logbus = require('./logbus');
+logbus.install();
+
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { VSPhoneRegistrar } = require('./registrar');
 const { AccountDB } = require('./db');
 const { AccountProducer } = require('./producer');
-const { parseArgs, sleep } = require('./util');
+const { createMailbox } = require('./mailbox');
+const { parseArgs, sleep, genPassword } = require('./util');
+const { renderDashboard } = require('./dashboard');
 
 const ROOT = path.resolve(__dirname, '..');
 const args = parseArgs(process.argv);
@@ -66,6 +77,22 @@ function sendText(res, status, text) {
 
 function isFalse(value) {
   return value === false || value === 'false' || value === '0' || value === 'no';
+}
+
+function sendHtml(res, status, html) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': Buffer.byteLength(html),
+    'Cache-Control': 'no-store',
+  });
+  res.end(html);
+}
+
+function withTimeout(promise, timeoutMs) {
+  return Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs)),
+  ]);
 }
 
 async function main() {
@@ -104,9 +131,24 @@ async function main() {
       : args.producer !== undefined
         ? !isFalse(args.producer)
         : (serverCfg.producer?.enabled ?? true);
-  const producerDelay = Number(args['producer-delay'] ?? serverCfg.producer?.delayMs ?? cfg.delayMs ?? 15000);
+  const producerDelay = Number(args['producer-delay'] ?? serverCfg.producer?.delayMs ?? cfg.delayMs ?? 7000);
   const producerJitter = Number(args['producer-jitter'] ?? serverCfg.producer?.jitterMs ?? 0);
   const mailboxProvider = args.provider || serverCfg.producer?.mailbox?.provider || 'inboxkitten';
+  const restartEveryMs = Math.max(0, Number(
+    args['restart-every-ms'] ??
+    (args['restart-every-minutes'] != null ? Number(args['restart-every-minutes']) * 60000 : null) ??
+    serverCfg.producer?.restartEveryMs ??
+    (serverCfg.producer?.restartEveryMinutes != null ? Number(serverCfg.producer.restartEveryMinutes) * 60000 : null) ??
+    process.env.BROWSER_RESTART_EVERY_MS ??
+    (process.env.BROWSER_RESTART_EVERY_MINUTES != null ? Number(process.env.BROWSER_RESTART_EVERY_MINUTES) * 60000 : null) ??
+    7200000
+  ) || 0);
+  const restartAfterFailures = Math.max(0, Number(
+    args['restart-after-failures'] ??
+    serverCfg.producer?.restartAfterFailures ??
+    process.env.BROWSER_RESTART_AFTER_FAILURES ??
+    5
+  ) || 0);
 
   // ---- multi-login warmup (flag, mac dinh tat) ----
   const multiLogin = args['multi-login'] !== undefined
@@ -117,12 +159,44 @@ async function main() {
   const loginWindowMs = Number(args['login-window'] ?? serverCfg.multiLogin?.windowMs ?? 180000);
   let shuttingDown = false;
 
+  // Trang thai restart cho dashboard (/restart + /health).
+  const restartState = {
+    count: 0,
+    lastAt: null,
+    lastReason: null,
+    restarting: false,
+    lastError: null,
+  };
+
+  function isAuthorized(req, query) {
+    const key = req.headers['x-api-key'] || query.apikey || query.apiKey || '';
+    return apiKeys.size === 0 || apiKeys.has(key);
+  }
+  let workers = [];
+
+  // ---- buff: /buff?invite=... dung account rieng trong bang buff (khong dung /register) ----
+  const buffCfg = serverCfg.buff || {};
+  const buffEnabled = args.buff !== undefined
+    ? !isFalse(args.buff)
+    : args['no-buff'] !== undefined
+      ? false
+      : buffCfg.enabled !== false;
+  const buffTtlDays = Math.max(1, Number(args['buff-ttl-days'] ?? buffCfg.ttlDays ?? 7) || 7);
+  const buffMaxAttempts = Math.max(1, Number(args['buff-attempts'] ?? buffCfg.maxAttempts ?? 1) || 1);
+  // register: dang ky account MOI voi channel=invite (cach duy nhat VSPhone cong invite).
+  // login: chi login account co san (de test, KHONG cong invite).
+  const buffMode = String(args['buff-mode'] || buffCfg.mode || 'register').toLowerCase();
+  const buffTimeoutMs = Math.max(60000, Number(args['buff-timeout'] ?? buffCfg.timeoutMs ?? 240000) || 240000);
+
   // ---- PostgreSQL ----
   const dbCfg = {
     ...(cfg.database || {}),
     connectionString:
       args['db-url'] || cfg.database?.connectionString || process.env.DATABASE_URL || '',
-    table: args['db-table'] || cfg.database?.table || 'vsphone_accounts',
+    table: args['db-table'] || cfg.database?.table || 'vsphone_pool',
+    buffTable: args['buff-table'] || buffCfg.table || cfg.database?.buffTable || 'vsphone_buff',
+    buffUseTable: args['buff-use-table'] || buffCfg.useTable || cfg.database?.buffUseTable || 'vsphone_buff_use',
+    buffTtlDays,
   };
   const db = new AccountDB(dbCfg, console.log);
   await db.connect();
@@ -134,19 +208,54 @@ async function main() {
     autoCaptcha: cfg.autoCaptcha ?? true,
     mailbox: { ...(cfg.mailbox || {}), provider: mailboxProvider },
   };
-  const registrar = new VSPhoneRegistrar(regCfg, console.log);
-  await registrar.launch();
+  async function createRegistrar() {
+    const r = new VSPhoneRegistrar(regCfg, console.log);
+    // Hybrid khong giu browser suot ngay: browser chi duoc launch khi can captcha
+    // (hoac khi chay che do full-browser). Warmup/login bang mat khau dung API thuan.
+    if (!r.hybridEnabled) await r.launch();
+    return r;
+  }
+  let registrar = await createRegistrar();
 
-  const producer = new AccountProducer({
-    registrar,
-    db,
-    mailboxCfg: { ...regCfg.mailbox, provider: 'inboxkitten' },
-    delayMs: producerDelay,
-    jitterMs: producerJitter,
-    passwordLength: cfg.passwordLength || 12,
-    maxAccounts,
-    log: console.log,
-  });
+  function createProducer() {
+    const p = new AccountProducer({
+      registrar,
+      db,
+      mailboxCfg: { ...regCfg.mailbox, provider: 'inboxkitten' },
+      delayMs: producerDelay,
+      jitterMs: producerJitter,
+      passwordLength: cfg.passwordLength || 12,
+      maxAccounts,
+      maxAgeSeconds: maxAge,
+      buffTtlDays,
+      restartEveryMs,
+      restartAfterFailures,
+      log: console.log,
+    });
+    // Producer vua dang ky xong account bi /buff chim lua -> tra thang cho request.
+    p.onBuffClaim = (account, invite) => {
+      if (!buffWaiter || buffWaiter.invite !== invite) return;
+      const waiter = buffWaiter;
+      buffWaiter = null;
+      clearTimeout(waiter.timer);
+      waiter.resolve({
+        ok: true,
+        invite,
+        email: account.email,
+        password: account.password || '',
+        passwd: account.password || '',
+        userId: account.userId || '',
+        userid: account.userId || '',
+        token: account.token || '',
+        mode: 'register',
+        reusedProducer: true,
+        apiCode: null,
+        attempt: 1,
+      });
+    };
+    return p;
+  }
+  let producer = createProducer();
   // ---- hang doi warmup: login -> logout -> login lai trong vong 3p ----
   const warmupQueue = [];
   function enqueueWarmup(account) {
@@ -158,9 +267,11 @@ async function main() {
     console.log(`[warmup] xep hang ${account.email} (han ${Math.round(loginWindowMs / 1000)}s, hang doi: ${warmupQueue.length})`);
   }
 
-  async function loginWorker(id) {
-    console.log(`[warmup] worker ${id} san sang`);
-    while (!shuttingDown) {
+  // Tang generation khi restart de worker cu tu ket thuc, worker moi chay tiep.
+  let workerGeneration = 0;
+  async function loginWorker(id, generation) {
+    console.log(`[warmup] worker ${id} san sang (gen ${generation})`);
+    while (!shuttingDown && generation === workerGeneration) {
       const job = warmupQueue.shift();
       if (!job) {
         await sleep(1000);
@@ -172,15 +283,14 @@ async function main() {
       }
       let session = null;
       try {
-        session = await registrar.newLightSession(console.log);
-        const first = await session.loginExisting(job.account, {
-          timeoutMs: Math.min(120000, Math.max(1000, job.expiresAt - Date.now())),
-        });
+        const loginTarget = registrar.hybridEnabled
+          ? registrar
+          : (session = await registrar.newLightSession(console.log));
+        const timeoutMs = Math.min(120000, Math.max(1000, job.expiresAt - Date.now()));
+        const first = await loginTarget.loginExisting(job.account, { timeoutMs });
         console.log(`[warmup] worker ${id}: login 1 ${job.account.email} ok (code=${first.apiCode})`);
-        await session.logout();
-        const second = await session.loginExisting(job.account, {
-          timeoutMs: Math.min(120000, Math.max(1000, job.expiresAt - Date.now())),
-        });
+        await loginTarget.logout();
+        const second = await loginTarget.loginExisting(job.account, { timeoutMs });
         console.log(`[warmup] worker ${id}: login 2 ${job.account.email} ok (code=${second.apiCode}) — multi-progress`);
       } catch (err) {
         console.error(`[warmup] worker ${id} loi (${job.account.email}): ${err.message}`);
@@ -188,7 +298,196 @@ async function main() {
         if (session) await session.closeContext();
       }
     }
-    console.log(`[warmup] worker ${id} da dung`);
+    console.log(`[warmup] worker ${id} da dung (gen ${generation})`);
+  }
+
+  function startWorkers() {
+    if (!multiLogin) return [];
+    return Array.from({ length: loginWorkers }, (_, i) => loginWorker(i + 1, workerGeneration));
+  }
+
+  // ---- buff worker ----
+  // Xep hang de khong mo qua nhieu dang ky/login cung luc.
+  let buffChain = Promise.resolve();
+  let buffWaiter = null; // { invite, resolve, timer } — request /buff dang doi producer
+
+  /** Chim lua dang ky cua producer neu no chua submit /api/user/login. */
+  function claimProducerRegistration(invite) {
+    if (!producerEnabled || !producer.running || !producer.registering) return Promise.resolve(null);
+    if (registrar.submittingLogin) return Promise.resolve(null); // qua muon de doi channel
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (buffWaiter && buffWaiter.invite === invite) buffWaiter = null;
+        registrar.pendingBuffInvite = '';
+        resolve(null);
+      }, buffTimeoutMs);
+      buffWaiter = { invite, resolve, timer };
+      registrar.pendingBuffInvite = invite;
+      console.log(`[buff] invite=${invite} dang cho account producer dang tao (chiem luat)`);
+    });
+  }
+
+  /** Che do login account co san — KHONG cong invite, chi de test. */
+  async function doBuffLogin(invite) {
+    let lastError = 'khong con account buff san sang (con han hoac chua duoc buff cho invite nay)';
+    for (let attempt = 1; attempt <= buffMaxAttempts; attempt++) {
+      let session = null;
+      let picked = null;
+      try {
+        picked = await db.takeForBuff({ ttlDays: buffTtlDays, inviteCode: invite });
+        if (!picked) break;
+        const loginTarget = registrar.hybridEnabled
+          ? registrar
+          : (session = await registrar.newLightSession(console.log));
+        const res = await loginTarget.loginExisting(
+          { email: picked.email, password: picked.password },
+          { channel: invite, timeoutMs: 120000 },
+        );
+        console.log(`[buff] invite=${invite} ${picked.email} login ok (code=${res.apiCode}, lan ${attempt})`);
+        return {
+          ok: true,
+          invite,
+          email: picked.email,
+          password: picked.password || '',
+          passwd: picked.password || '',
+          userId: picked.userId || res.userId || '',
+          userid: picked.userId || res.userId || '',
+          token: res.token || picked.token || '',
+          mode: 'login',
+          apiCode: res ? res.apiCode : null,
+          attempt,
+        };
+      } catch (err) {
+        lastError = err.message;
+        console.error(`[buff] invite=${invite} that bai (lan ${attempt}): ${err.message}`);
+        if (picked && picked.id) {
+          try {
+            await db.releaseBuffUse(picked.id, invite);
+          } catch (releaseErr) {
+            console.error(`[buff] khong huy reservation duoc: ${releaseErr.message}`);
+          }
+        }
+      } finally {
+        if (session) await session.closeContext();
+      }
+    }
+    return { ok: false, invite, error: lastError };
+  }
+
+  /** Che do DANG KY account moi voi channel=invite — VSPhone moi cong invite that. */
+  async function doBuffRegister(invite) {
+    const reused = await claimProducerRegistration(invite);
+    if (reused) return reused;
+
+    let lastError = '';
+    for (let attempt = 1; attempt <= buffMaxAttempts; attempt++) {
+      let session = null;
+      try {
+        if (!registrar.hybridEnabled) await registrar.ensureAlive(console.log);
+        const mailbox = createMailbox({ ...regCfg.mailbox }, console.log);
+        await mailbox.create();
+        const password = genPassword(cfg.passwordLength || 12);
+        // Hybrid tu mo page ngan han luc can captcha; khong can session o day.
+        if (!registrar.hybridEnabled) session = await registrar.newSession();
+        const account = await registrar.registerOne({
+          email: mailbox.address,
+          password,
+          mailbox,
+          channel: invite,
+        });
+        await db.save(account, { target: 'buff' });
+        await db.markBuffUsed(account.email, invite);
+        console.log(`[buff] invite=${invite} dang ky moi ${account.email} thanh cong (lan ${attempt})`);
+        return {
+          ok: true,
+          invite,
+          email: account.email,
+          password: account.password || '',
+          passwd: account.password || '',
+          userId: account.userId || '',
+          userid: account.userId || '',
+          token: account.token || '',
+          mode: 'register',
+          apiCode: null,
+          attempt,
+        };
+      } catch (err) {
+        lastError = err.message;
+        console.error(`[buff] invite=${invite} dang ky that bai (lan ${attempt}): ${err.message}`);
+      } finally {
+        if (session) await session.closeContext();
+      }
+    }
+    return { ok: false, invite, error: lastError };
+  }
+
+  async function doBuff(invite) {
+    return buffMode === 'login' ? doBuffLogin(invite) : doBuffRegister(invite);
+  }
+
+  function queueBuff(invite) {
+    const job = buffChain.then(() => doBuff(invite), () => doBuff(invite));
+    buffChain = job.catch(() => {});
+    return job;
+  }
+
+  /** Dung toan bo (producer / warmup / buff queue / browser) roi chay lai tu dau. */
+  async function restartAll(reason) {
+    if (restartState.restarting) {
+      return { ok: false, error: 'mot lan restart dang chay' };
+    }
+    restartState.restarting = true;
+    const startedAt = Date.now();
+    const label = String(reason || 'manual').slice(0, 120);
+    console.log(`[restart] bat dau (ly do: ${label})`);
+    try {
+      // 1) Dung producer, doi vong lap cu ket thuc (khong doi het delay).
+      producer.stop();
+      const stopped = await withTimeout(producer.waitUntilStopped(), 180000);
+      if (!stopped) console.warn('[restart] producer khong kip dung sau 180s, van tiep tuc');
+
+      // 2) Dung warmup worker cu (generation khong con khop -> tu thoat).
+      workerGeneration += 1;
+
+      // 3) Huy request /buff dang cho producer.
+      if (buffWaiter) {
+        clearTimeout(buffWaiter.timer);
+        buffWaiter.resolve(null);
+        buffWaiter = null;
+      }
+      registrar.pendingBuffInvite = '';
+
+      // 4) Dong browser, xoa hang doi va reset chuoi buff.
+      await registrar.reset();
+      warmupQueue.length = 0;
+      buffChain = Promise.resolve();
+
+      // 5) Tao lai registrar + producer va khoi dong lai tu dau.
+      registrar = await createRegistrar();
+      producer = createProducer();
+      if (producerEnabled) {
+        producer.runForever().catch((err) => console.error('[producer] fatal:', err.message));
+      }
+      workers = startWorkers();
+
+      restartState.count += 1;
+      restartState.lastAt = new Date().toISOString();
+      restartState.lastReason = label;
+      restartState.lastError = null;
+      console.log(`[restart] hoan tat trong ${Date.now() - startedAt}ms (lan ${restartState.count})`);
+      return {
+        ok: true,
+        count: restartState.count,
+        lastAt: restartState.lastAt,
+        elapsedMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      restartState.lastError = err.message;
+      console.error(`[restart] loi: ${err.message}`);
+      return { ok: false, error: err.message };
+    } finally {
+      restartState.restarting = false;
+    }
   }
 
   // ---- HTTP server ----
@@ -198,27 +497,72 @@ async function main() {
     const pathname = url.split('?')[0];
 
     try {
+      if (pathname === '/favicon.ico') {
+        res.writeHead(204);
+        return res.end();
+      }
+
+      if (pathname === '/' || pathname === '/dashboard' || pathname === '/dashboard.html') {
+        return sendHtml(res, 200, renderDashboard());
+      }
+
+      if (pathname === '/logs') {
+        if (!isAuthorized(req, query)) {
+          return send(res, 401, { ok: false, error: 'invalid api key' });
+        }
+        return send(res, 200, { ok: true, lines: logbus.tail(query.lines) });
+      }
+
+      if (pathname === '/restart') {
+        if (req.method !== 'POST') {
+          return send(res, 405, { ok: false, error: 'POST /restart de restart' });
+        }
+        if (!isAuthorized(req, query)) {
+          return send(res, 401, { ok: false, error: 'invalid api key' });
+        }
+        let body = {};
+        try {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const raw = Buffer.concat(chunks).toString('utf8');
+          if (raw) body = JSON.parse(raw);
+        } catch (_) { /* body khong bat buoc */ }
+        const result = await restartAll(body.reason || query.reason || 'dashboard');
+        return send(res, result.ok ? 200 : 503, result);
+      }
+
       if (pathname === '/health' || pathname === '/ping') {
         return send(res, 200, {
           ok: true,
+          restart: { ...restartState },
           producer: producerEnabled
             ? {
                 running: producer.running,
                 created: producer.created,
                 failed: producer.failed,
+                consecutiveFailures: producer.consecutiveFailures || 0,
                 maxAccounts: producer.maxAccounts,
                 skipped: producer.skipped,
                 lastSkipAt: producer.lastSkipAt || null,
                 lastSuccessAt: producer.lastSuccessAt || null,
                 lastError: producer.lastError || null,
                 lastErrorAt: producer.lastErrorAt || null,
+                browserRestarts: producer.browserRestarts || 0,
+                lastBrowserRestartAt: producer.lastBrowserRestartAt ? new Date(producer.lastBrowserRestartAt).toISOString() : null,
+                restartEveryMs: producer.restartEveryMs || 0,
+                restartAfterFailures: producer.restartAfterFailures || 0,
               }
             : 'off',
           warmup: { enabled: multiLogin, queued: warmupQueue.length },
+          buff: buffEnabled
+            ? { enabled: true, ttlDays: buffTtlDays, ...(await db.buffStats({ ttlDays: buffTtlDays })) }
+            : { enabled: false },
           browser: {
+            mode: registrar.hybridEnabled ? 'hybrid-on-captcha' : 'full-browser',
             healthy: typeof registrar.isHealthy === 'function' ? registrar.isHealthy() : null,
             relaunches: registrar.relaunchCount || 0,
             recycles: registrar.recycleCount || 0,
+            lastRelaunchAt: registrar.lastRelaunchAt || null,
             rssMb: Math.round(process.memoryUsage().rss / 1048576),
           },
           pool: {
@@ -229,12 +573,30 @@ async function main() {
         });
       }
 
+      // /buff: dung account rieng trong bang buff (KHONG doc public.vsphone_pool).
+      if (pathname === '/buff') {
+        if (!buffEnabled) {
+          return send(res, 503, { ok: false, error: 'buff bi tat (--no-buff / server.buff.enabled=false)' });
+        }
+        if (!isAuthorized(req, query)) {
+          return send(res, 401, { ok: false, error: 'invalid api key' });
+        }
+        const invite = String(query.invite || query.code || '').trim();
+        if (!invite) {
+          return send(res, 400, { ok: false, error: 'thieu invite (vd: /buff?invite=ABC)' });
+        }
+        const result = await queueBuff(invite);
+        if (!result.ok) {
+          return send(res, 503, { ok: false, invite, error: result.error });
+        }
+        return send(res, 200, result);
+      }
+
       if (!['/register', '/account', '/pool/account'].includes(pathname)) {
         return send(res, 404, { ok: false, error: 'not found' });
       }
 
-      const key = req.headers['x-api-key'] || query.apikey || query.apiKey || '';
-      if (apiKeys.size > 0 && !apiKeys.has(key)) {
+      if (!isAuthorized(req, query)) {
         return send(res, 401, { ok: false, error: 'invalid api key' });
       }
 
@@ -248,7 +610,9 @@ async function main() {
       }
 
       enqueueWarmup(account);
-      const pair = `${account.email}|${account.password}`;
+      const token = account.token || '';
+      const userId = account.userId || '';
+      const pair = `${account.email}|${account.password}|${userId}|${token}`;
       if (query.format === 'raw' || query.raw === '1') {
         return sendText(res, 200, pair + '\n');
       }
@@ -257,8 +621,10 @@ async function main() {
         account: pair,
         email: account.email,
         password: account.password,
-        token: account.token,
-        userId: account.userId,
+        passwd: account.password,
+        userId,
+        userid: userId,
+        token,
         createdAt: account.createdAt,
       });
     } catch (err) {
@@ -269,10 +635,16 @@ async function main() {
 
   server.listen(port, () => {
     console.log(`[server] lang nghe port ${port}`);
+    console.log(`[server] dashboard: / (hoac /dashboard) — xem status/log, nut Restart tu dau`);
     console.log(`[server] GET/POST /register | ?apikey=<key> | x-api-key header | ?format=raw`);
     console.log(`[server] pool: toi da ${maxAccounts} account; lay CU NHEST co tuoi >=${minAge}s va con han >=${minRemaining}s (tuoi <=${takeMaxAge}s); xoa >${maxAge}s`);
-    console.log(`[server] producer: ${producerEnabled ? `bat (inboxkitten, nghi ${producerDelay}ms, dung khi pool day ${maxAccounts})` : 'tat (--no-producer)'}`);
+    const restartDesc = restartEveryMs > 0 || restartAfterFailures > 0
+      ? `restart browser moi ${Math.round(restartEveryMs / 60000)}p/sau ${restartAfterFailures} loi lien tiep`
+      : 'restart browser tat';
+    console.log(`[server] che do: ${registrar.hybridEnabled ? 'hybrid (API thuan, browser chi luc captcha)' : 'full-browser'}`);
+    console.log(`[server] producer: ${producerEnabled ? `bat (inboxkitten, nghi ${producerDelay}ms, dung khi pool day ${maxAccounts}, ${restartDesc})` : 'tat (--no-producer)'}`);
     console.log(`[server] multi-login: ${multiLogin ? `bat (${loginWorkers} worker, han ${loginWindowMs}ms)` : 'tat (them --multi-login de bat)'}`);
+    console.log(`[server] buff: ${buffEnabled ? `bat (/buff?invite=..., che do ${buffMode}, bang ${dbCfg.buffTable}, han ${buffTtlDays} ngay, khong cap; uu tien dung account producer dang tao)` : 'tat'}`);
   });
 
   // Dinh ky don dep account qua lu ngay ca khi khong co request nao.
@@ -284,7 +656,7 @@ async function main() {
   if (producerEnabled) {
     producer.runForever().catch((err) => console.error('[producer] fatal:', err.message));
   }
-  const workers = multiLogin ? Array.from({ length: loginWorkers }, (_, i) => loginWorker(i + 1)) : [];
+  workers = startWorkers();
 
   const shutdown = () => {
     if (shuttingDown) return;
