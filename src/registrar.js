@@ -589,30 +589,41 @@ class VSPhoneRegistrar {
    * - mailbox: provider co waitForCode()
    */
   /**
-   * Lay captchaVerifyParam tu Aliyun bang browser ngan han.
-   * Browser chi bat o day; checkEmail/smsSend/login se do API client thuc hien.
-   * Khong bo qua captcha: van chay SDK that va gui param cho server kiem tra.
+   * Gui ma xac thuc bang browser ngan han (chi luc can captcha Aliyun).
+   *
+   * Request /api/sms/smsSend duoc chinh page that gui (route.fetch), khong goi lai
+   * tu Node: VSPhone kiem tra chu ky/session cua captchaVerifyParam, goi lai tu API
+   * thuần de bi "Signature verification failed" (code 2019).
+   * checkEmail va login van dung API thuàn; browser dong ngay sau khi co response.
    */
-  async captureCaptchaVerifyParam({ email, channel = '' }) {
+  async requestSmsCode({ email, channel = '' }) {
     const log = this.log;
     const pattern = '**/api/sms/smsSend';
     await this.ensureAlive(log);
     const session = await this.newSession();
     const page = session.page;
-    let resolveCaptured = null;
-    let captured = null;
+    let resolveResult = null;
+    let result = null;
 
     await page.route(pattern, async (route) => {
-      let body = null;
-      try { body = JSON.parse(route.request().postData() || '{}'); } catch (_) { /* ignore */ }
-      captured = body;
-      if (resolveCaptured) resolveCaptured(body);
-      // Tra response gia de page khong tu gui smsSend; request that do api-client gui.
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ code: 200, msg: 'success', isRegister: true }),
-      });
+      let json = null;
+      try {
+        // Gi nguyen headers/body/cookie cua browser de server verify captcha hop le.
+        const response = await route.fetch({ timeout: 60000 });
+        const text = await response.text();
+        try { json = JSON.parse(text); } catch (_) { /* giu text de debug */ }
+        await route.fulfill({ response, body: text });
+      } catch (err) {
+        log(`[api] smsSend that bai: ${err.message}`);
+        json = { code: 500, msg: err.message };
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(json),
+        }).catch(() => {});
+      }
+      result = json;
+      if (resolveResult) resolveResult(json);
     });
 
     const registerUrl = channel
@@ -625,16 +636,20 @@ class VSPhoneRegistrar {
       await session.typeInto(SEL.email, email, 20);
       await session.ensureTosChecked();
       await page.click(SEL.submit);
-      await page.waitForSelector(SEL.getCode, { timeout: 20000 });
+      // Khong bat buoc phai thay nut "Get code": SDK co tu mo popup hoac da san sang.
+      // openCaptcha() se tu click nut neu co va kiem tra popup that.
+      await page.waitForSelector(SEL.getCode, { timeout: 20000 }).catch(() => {
+        log('[captcha] khong thay #get-captcha-code, thu mo popup truc tiep');
+      });
 
       const timeoutMs = Math.max(30000, Number(this.cfg.captchaTimeoutMs) || 120000);
       for (let attempt = 1; attempt <= 3; attempt++) {
-        captured = null;
-        const capturePromise = new Promise((resolve) => { resolveCaptured = resolve; });
+        result = null;
+        const resultPromise = new Promise((resolve) => { resolveResult = resolve; });
         const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs));
 
         await session.openCaptcha();
-        log(`[*] Hybrid: dang giai captcha de lay verifyParam (lan ${attempt}/3)...`);
+        log(`[*] Hybrid: dang giai captcha de gui ma (lan ${attempt}/3)...`);
         try {
           await solveAliyunPuzzle(page, session.imageBuffers, log, {
             maxAttempts: 3,
@@ -645,11 +660,14 @@ class VSPhoneRegistrar {
           log(`[!] Hybrid solver loi: ${err.message}`);
         }
 
-        const body = await Promise.race([capturePromise, timeoutPromise]);
-        if (body && body.captchaVerifyParam) return body.captchaVerifyParam;
-        log(`[captcha] Hybrid chua lay duoc verifyParam (lan ${attempt}), thu lai...`);
+        const res = await Promise.race([resultPromise, timeoutPromise]);
+        if (res) {
+          log(`[*] Hybrid smsSend: code=${res.code} isRegister=${res.isRegister}`);
+          return res;
+        }
+        log(`[captcha] chua bat duoc response smsSend (lan ${attempt}), thu lai...`);
       }
-      throw new Error('Khong lay duoc captchaVerifyParam sau 3 lan');
+      throw new Error('Khong gui duoc ma xac thuc sau 3 lan (khong bat duoc response smsSend)');
     } finally {
       await page.unroute(pattern).catch(() => {});
       await session.closeContext();
@@ -668,9 +686,9 @@ class VSPhoneRegistrar {
 
     let sms = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
-      const captchaVerifyParam = await this.captureCaptchaVerifyParam({ email, channel: activeChannel });
-      sms = await api.smsSend({ email, captchaVerifyParam });
-      if (sms.code === 200) break;
+      // Chinh browser gui /api/sms/smsSend ngay sau khi solve captcha de chu ky hop le.
+      sms = await this.requestSmsCode({ email, channel: activeChannel });
+      if (sms && sms.code === 200) break;
       if (isRateLimited(sms)) {
         const wait = 60000 * attempt;
         log(`[api] smsSend bi chan tan so, nghi ${Math.round(wait / 1000)}s roi lay captcha moi`);

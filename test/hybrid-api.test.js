@@ -61,21 +61,24 @@ function jsonResponse(json, status = 200) {
   assert.deepStrictEqual(logged, { token: 't-login', userId: '99', apiCode: 200 });
   assert.strictEqual(reg.browser, null, 'hybrid login khong duoc launch browser');
 
-  // --- hybrid register: chi goi solver captcha, khong page cho login ---
-  const smsBodies = [];
+  // --- hybrid register: browser gui smsSend that, login van bang API thuan ---
+  let smsCalls = 0;
   reg._api = {
     checkEmail: async () => true,
-    smsSend: async (body) => {
-      smsBodies.push(body);
-      return { code: 200, isRegister: true };
-    },
+    // Khong duoc goi: goi lai tu Node bi VSPhone tra "Signature verification failed".
+    smsSend: async () => { throw new Error('khong duoc goi api.smsSend'); },
     login: async (body) => {
       assert.strictEqual(body.verifyCode, '654321');
       assert.strictEqual(body.channel, 'INVITE');
       return { code: 200, data: { token: 't-reg', userId: 123 } };
     },
   };
-  reg.captureCaptchaVerifyParam = async () => 'captcha-param';
+  reg.requestSmsCode = async ({ email, channel }) => {
+    smsCalls++;
+    assert.strictEqual(email, 'c@inboxkitten.com');
+    assert.strictEqual(channel, 'INVITE');
+    return { code: 200, isRegister: true };
+  };
   const mail = { waitForCode: async () => '654321' };
   const account = await reg.registerOne({
     email: 'c@inboxkitten.com',
@@ -86,9 +89,7 @@ function jsonResponse(json, status = 200) {
   assert.strictEqual(account.email, 'c@inboxkitten.com');
   assert.strictEqual(account.token, 't-reg');
   assert.strictEqual(account.userId, '123');
-  assert.strictEqual(smsBodies.length, 1);
-  assert.strictEqual(smsBodies[0].captchaVerifyParam, 'captcha-param');
-  assert.strictEqual(smsBodies[0].email, 'c@inboxkitten.com');
+  assert.strictEqual(smsCalls, 1, 'phai gui ma qua browser 1 lan');
 
   console.log('hybrid-api: OK');
 })().catch((err) => {
