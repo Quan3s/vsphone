@@ -45,6 +45,31 @@ function jsonResponse(json, status = 200) {
     channel: 'INVITE',
   });
   assert.strictEqual(calls[1].opts.headers.channel, 'INVITE');
+
+  // --- HTTP 524/5xx tam thoi duoc thu lai, 4xx thi khong ---
+  let attempts = 0;
+  global.fetch = async () => {
+    attempts++;
+    if (attempts === 1) return { ok: false, status: 524, text: async () => '' };
+    return jsonResponse({ code: 200, data: true });
+  };
+  const retried = await api.request('/api/user/checkEmail', {
+    query: { mobilePhone: 'retry@inboxkitten.com' },
+    retries: 2, retryBaseMs: 1,
+  });
+  assert.strictEqual(retried.data, true);
+  assert.strictEqual(attempts, 2, '524 phai duoc thu lai 1 lan');
+
+  attempts = 0;
+  global.fetch = async () => {
+    attempts++;
+    return { ok: false, status: 400, text: async () => '{}' };
+  };
+  await assert.rejects(
+    () => api.request('/api/user/login', { method: 'POST', body: {}, retries: 2, retryBaseMs: 1 }),
+    /HTTP 400/,
+  );
+  assert.strictEqual(attempts, 1, '4xx khong duoc thu lai');
   global.fetch = originalFetch;
 
   // --- hybrid login: khong mo browser ---

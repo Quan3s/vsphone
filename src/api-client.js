@@ -66,40 +66,66 @@ class VSPhoneApiClient {
     };
   }
 
-  async request(path, { method = 'GET', query, body, headers = {}, timeoutMs = 30000 } = {}) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  /**
+   * 524/502/503/504 la gateway timeout tam thoi tu VSPhone. Thu lai ngan de
+   * producer/warmup khong tinh la that bai that. Mac dinh KHONG retry; chi bat
+   * o nhung endpoint duoc goi bang API thuan (checkEmail, login). Rieng
+   * smsSend phai do browser page gui (route.fetch) — goi lai tu Node se sai
+   * signature (2019).
+   */
+  async request(path, {
+    method = 'GET', query, body, headers = {}, timeoutMs = 30000,
+    retries = 0, retryBaseMs = 1000,
+  } = {}) {
     let url = `${this.base}${path}`;
     if (query && Object.keys(query).length) {
       url += `?${new URLSearchParams(query).toString()}`;
     }
-    try {
-      const res = await fetch(url, {
-        method,
-        headers: this.headers(headers),
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      const text = await res.text();
-      let json = null;
-      try { json = JSON.parse(text); } catch (_) { /* giu text de debug */ }
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} ${path} :: ${String(text).slice(0, 300)}`);
+    for (let attempt = 1; ; attempt++) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, {
+          method,
+          headers: this.headers(headers),
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: ctrl.signal,
+        });
+        const text = await res.text();
+        let json = null;
+        try { json = JSON.parse(text); } catch (_) { /* giu text de debug */ }
+        if (!res.ok) {
+          const err = new Error(`HTTP ${res.status} ${path} :: ${String(text).slice(0, 300)}`);
+          err.status = res.status;
+          throw err;
+        }
+        if (!json || typeof json !== 'object') {
+          throw new Error(`Response khong phai JSON ${path} :: ${String(text).slice(0, 300)}`);
+        }
+        return json;
+      } catch (err) {
+        const status = err.status;
+        const transient = status === 429 || status === 524
+          || (status >= 500 && status < 600)
+          || err.name === 'AbortError'
+          || /fetch failed|network|ECONNRESET|ETIMEDOUT|socket hang up/i.test(String(err.message || ''));
+        if (!transient || attempt > retries) throw err;
+        const wait = retryBaseMs * (2 ** (attempt - 1));
+        this.log(`[api] ${path} tam thoi that bai (${attempt}/${retries + 1}), thu lai sau ${wait}ms: ${err.message}`);
+        await sleep(wait);
+      } finally {
+        clearTimeout(timer);
       }
-      if (!json || typeof json !== 'object') {
-        throw new Error(`Response khong phai JSON ${path} :: ${String(text).slice(0, 300)}`);
-      }
-      return json;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
   /** GET /api/user/checkEmail — data=true nghi la email chua ton tai. */
-  async checkEmail(email, { retries = 5, baseDelayMs = 60000 } = {}) {
+  async checkEmail(email, { retries = 5, baseDelayMs = 60000, transientRetries = 2 } = {}) {
     for (let attempt = 1; attempt <= retries; attempt++) {
       const res = await this.request('/api/user/checkEmail', {
         query: { mobilePhone: email },
+        retries: transientRetries,
+        retryBaseMs: 1500,
       });
       if (res.code === 200) return res.data === true;
       if (isRateLimited(res)) {
@@ -132,7 +158,7 @@ class VSPhoneApiClient {
    *  - loginType=1: mat khau (site dung cho code login)
    *  - verifyCode: chi co khi dang ky/code login.
    */
-  async login({ email, password, verifyCode, channel = '', loginType = 0 }) {
+  async login({ email, password, verifyCode, channel = '', loginType = 0, transientRetries = 2 }) {
     const body = {
       mobilePhone: email,
       loginType,
@@ -144,6 +170,8 @@ class VSPhoneApiClient {
       method: 'POST',
       headers: channel ? { channel } : {},
       body,
+      retries: transientRetries,
+      retryBaseMs: 1500,
     });
   }
 
