@@ -56,6 +56,26 @@ class AccountProducer {
     // /buff co the chim lua dang ky dang chay: account se di vao bang buff thay vi pool.
     this.onBuffClaim = null;
     this.registering = false;
+    // Dashboard restart can doi vong lap cu ket thuc truoc khi bat vong moi.
+    this._stoppedPromise = null;
+    this._resolveStopped = null;
+  }
+
+  /** Promise resolved ngay sau khi runForever() ket thuc (de restart khong chong lan). */
+  waitUntilStopped(timeoutMs = 180000) {
+    if (!this._stoppedPromise || this.running === false) return Promise.resolve(true);
+    return Promise.race([
+      this._stoppedPromise,
+      new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs)),
+    ]);
+  }
+
+  /** Nghi nhung van kiem tra stop() moi 250ms de restart khong doi het delay. */
+  async sleepWhileRunning(ms) {
+    const deadline = Date.now() + Math.max(0, ms);
+    while (this.running && Date.now() < deadline) {
+      await sleep(Math.min(250, deadline - Date.now()));
+    }
   }
 
   /**
@@ -219,7 +239,9 @@ class AccountProducer {
 
   /** Chay vo han cho den khi goi stop(). Pool chi duoc co toi da maxAccounts. */
   async runForever() {
+    if (this.running) return;
     this.running = true;
+    this._stoppedPromise = new Promise((resolve) => { this._resolveStopped = resolve; });
     this.lastBrowserRestartAt = Date.now();
     let index = 0;
     const restartInfo = [];
@@ -246,14 +268,23 @@ class AccountProducer {
       const wait = this.delayMs + Math.floor(Math.random() * this.jitterMs);
       if (wait > 0) {
         this.log(`[producer] nghi ${Math.round(wait / 1000)}s truoc tai khoan tiep theo...`);
-        await sleep(wait);
+        await this.sleepWhileRunning(wait);
       }
     }
     this.log('[producer] da dung');
+    if (this._resolveStopped) {
+      this._resolveStopped(true);
+      this._resolveStopped = null;
+    }
   }
 
   stop() {
     this.running = false;
+    // Phong hop dong runForever() thoat vi loi truoc khi kip resolve.
+    if (this._resolveStopped) {
+      this._resolveStopped(true);
+      this._resolveStopped = null;
+    }
   }
 }
 

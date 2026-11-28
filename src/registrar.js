@@ -183,6 +183,21 @@ class VSPhoneRegistrar {
     }
   }
 
+  /** Dong browser va xoa reference de lan sau launch lai tu dau (dung cho restart). */
+  async reset() {
+    await this.close();
+    this.browser = null;
+    this.context = null;
+    this.page = null;
+    this.imageBuffers = null;
+    this.pendingBuffInvite = '';
+    this.submittingLogin = false;
+    this._launchPromise = null;
+    this.relaunchCount = 0;
+    this.recycleCount = 0;
+    this.lastRelaunchAt = null;
+  }
+
   /**
    * Mo them 1 cua so browser (context rieng) de chay song song.
    * Moi cua so co 1 popup captcha rieng -> nguoi dung xoay vong keo slider.

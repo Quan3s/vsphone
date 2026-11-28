@@ -51,6 +51,35 @@ curl -H "x-api-key: changeme-key-1" "http://localhost:3000/register?format=raw"
 curl http://localhost:3000/health
 ```
 
+## Dashboard + nút Restart
+
+Mở **`http://<host>:<port>/`** (hoặc `/dashboard`) trong trình duyệt để xem:
+
+- trạng thái producer (running, created/failed, lỗi gần nhất, số lần restart browser);
+- pool `/register` (total/ready/fresh/expiring/stale), buff, browser (healthy, RSS…);
+- **log gần đây** (ring buffer 800 dòng, lấy qua `GET /logs?lines=150`).
+
+Nhập API key vào ô trên cùng (hoặc mở `?apikey=<key>` — key được lưu trong `localStorage`), rồi bấm **“Restart từ đầu”** → xác nhận. Hệ thống sẽ:
+
+1. `stop()` producer và đợi vòng lặp cũ kết thúc (không đợi hết delay);
+2. tăng generation để warmup worker cũ tự thoát;
+3. huỷ request `/buff` đang chờ, xoá hàng đợi warmup/buff;
+4. đóng browser (`registrar.reset()`) và reset bộ đếm;
+5. tạo lại registrar + producer, chạy producer/worker lại từ đầu.
+
+Account đã lưu trong PostgreSQL **không bị xoá**. Trạng thái restart có trong `/health`:
+
+```json
+"restart": { "count": 1, "lastAt": "...", "lastReason": "dashboard", "restarting": false, "lastError": null }
+```
+
+Endpoint tương đương (dùng API key):
+
+```bash
+curl -X POST -H "x-api-key: changeme-key-1" -H 'Content-Type: application/json' \
+  -d '{"reason":"dashboard"}' http://localhost:3000/restart
+```
+
 ## Buff invite — bảng riêng `/buff?invite=<code>`
 
 Chế độ buff dùng **bảng riêng** `public.vsphone_buff`, **không đọc/ghi** `public.vsphone_pool` (bảng đó chỉ dành cho `/register`).
