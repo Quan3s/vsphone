@@ -696,7 +696,11 @@ class VSPhoneRegistrar {
     for (let attempt = 1; attempt <= 3; attempt++) {
       // Chinh browser gui /api/sms/smsSend ngay sau khi solve captcha de chu ky hop le.
       sms = await this.requestSmsCode({ email, channel: activeChannel });
-      if (sms && sms.code === 200) break;
+      // 1013 = server da gui ma truoc do, khong can gui lai: van co the chon ma trong hop thu.
+      if (sms && (sms.code === 200 || sms.code === 1013)) {
+        if (sms.code === 1013) log('[api] smsSend 1013: ma da duoc gui, chon ma tu hop thu');
+        break;
+      }
       if (isRateLimited(sms)) {
         const wait = 60000 * attempt;
         log(`[api] smsSend bi chan tan so, nghi ${Math.round(wait / 1000)}s roi lay captcha moi`);
@@ -705,7 +709,9 @@ class VSPhoneRegistrar {
       }
       throw new Error(`smsSend loi: ${JSON.stringify(sms)}`);
     }
-    if (!sms || sms.code !== 200) throw new Error('Khong gui duoc ma xac thuc sau 3 lan');
+    if (!sms || (sms.code !== 200 && sms.code !== 1013)) {
+      throw new Error('Khong gui duoc ma xac thuc sau 3 lan');
+    }
     log(`[*] Hybrid da gui ma xac thuc (isRegister=${sms.isRegister})`);
 
     const code = await mailbox.waitForCode({ timeoutMs: this.cfg.mailTimeoutMs });
