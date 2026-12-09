@@ -17,7 +17,7 @@ class AccountProducer {
     jitterMs = 0,
     passwordLength = 12,
     maxAccounts = 50,
-    maxAgeSeconds = 1800,
+    maxAgeSeconds = 777600,
     buffTtlDays = 7,
     restartEveryMs = 0,
     restartAfterFailures = 0,
@@ -33,7 +33,7 @@ class AccountProducer {
     this.jitterMs = Math.max(0, Number(jitterMs) || 0);
     this.passwordLength = passwordLength;
     this.maxAccounts = Math.max(1, Number(maxAccounts) || 50);
-    this.maxAgeSeconds = Math.max(1, Number(maxAgeSeconds) || 1800);
+    this.maxAgeSeconds = Math.max(1, Number(maxAgeSeconds) || 777600);
     this.buffTtlDays = Math.max(1, Number(buffTtlDays) || 7);
     this.restartEveryMs = Math.max(0, Number(restartEveryMs) || 0);
     this.restartAfterFailures = Math.max(0, Number(restartAfterFailures) || 0);

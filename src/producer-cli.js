@@ -77,7 +77,7 @@ async function main() {
     jitterMs: Number(args.jitter ?? producerCfg.jitterMs ?? cfg.delayJitterMs ?? 0),
     passwordLength: cfg.passwordLength || 12,
     maxAccounts: Number(args['max-accounts'] ?? poolCfg.maxAccounts ?? 50),
-    maxAgeSeconds: Number(args['pool-max'] ?? poolCfg.maxAgeSeconds ?? 1800),
+    maxAgeSeconds: Number(args['pool-max'] ?? poolCfg.maxAgeSeconds ?? 777600),
     buffTtlDays,
     restartEveryMs,
     restartAfterFailures,

@@ -47,7 +47,7 @@
     ],
     "pool": {
       "minAgeSeconds": 300,
-      "maxAgeSeconds": 1800,
+      "maxAgeSeconds": 777600,
       "minRemainingSeconds": 300,
       "maxAccounts": 50
     },

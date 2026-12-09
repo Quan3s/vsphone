@@ -175,7 +175,7 @@ class AccountDB {
    * Account qua han cua pool chinh KHONG bi xoa nua ma duoc chuyen sang bang buff.
    * created_at duoc giu nguyen de tinh han 7 ngay cua buff.
    */
-  async moveExpiredToBuff(maxAgeSeconds = 1800) {
+  async moveExpiredToBuff(maxAgeSeconds = 777600) {
     if (!this.pool) return 0;
     const q = `
       WITH picked AS (
@@ -201,7 +201,7 @@ class AccountDB {
   }
 
   /** Alias giu tuong thich: cleanup = chuyen sang buff, khong xoa. */
-  async cleanupStale(maxAgeSeconds = 1800) {
+  async cleanupStale(maxAgeSeconds = 777600) {
     return this.moveExpiredToBuff(maxAgeSeconds);
   }
 
@@ -308,10 +308,10 @@ class AccountDB {
    * Account con han < 5 phut KHONG bi lay, cu de den maxAge roi bi cleanup xoa.
    * Moc thoi gian hoan toan lay tu NOW() cua DB, khong dung local time.
    */
-  async takeOne({ minAgeSeconds = 300, maxAgeSeconds = 1800, minRemainingSeconds = 300 } = {}) {
+  async takeOne({ minAgeSeconds = 300, maxAgeSeconds = 777600, minRemainingSeconds = 300 } = {}) {
     if (!this.pool) return null;
     await this.cleanupStale(maxAgeSeconds);
-    // Tuoi toi da duoc lay = maxAge - minRemaining (VD 1800 - 300 = 1500s).
+    // Tuoi toi da duoc lay = maxAge - minRemaining (VD 777600 - 300)s.
     const takeMaxAge = Math.max(minAgeSeconds, maxAgeSeconds - minRemainingSeconds);
     const q = `
       WITH picked AS (
@@ -349,7 +349,7 @@ class AccountDB {
    *   expiring- con han < 5p => KHONG lay, doi den maxAge roi bi xoa
    *   stale   - qua maxAge (se bi cleanup xoa)
    */
-  async stats({ minAgeSeconds = 300, maxAgeSeconds = 1800, minRemainingSeconds = 300 } = {}) {
+  async stats({ minAgeSeconds = 300, maxAgeSeconds = 777600, minRemainingSeconds = 300 } = {}) {
     if (!this.pool) return { total: 0, ready: 0, fresh: 0, expiring: 0, stale: 0 };
     const takeMaxAge = Math.max(minAgeSeconds, maxAgeSeconds - minRemainingSeconds);
     const { rows } = await this.pool.query(
